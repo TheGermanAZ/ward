@@ -1,7 +1,8 @@
 "use client";
 
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip";
 import { ChevronDown, GitCommitHorizontal, Radar, SquareTerminal } from "lucide-react";
-import { useState } from "react";
 import type { ServiceHealth, ServiceLogEntry } from "@/lib/contracts";
 import { DiffLines } from "./markdown";
 import { Sparkline } from "./sparkline";
@@ -24,8 +25,6 @@ export function ServiceCard({
   readonly onInvestigate: (service: ServiceHealth) => void;
   readonly investigating: boolean;
 }) {
-  const [showDiff, setShowDiff] = useState(false);
-  const [showLogs, setShowLogs] = useState(service.status !== "healthy");
   const tone = STATUS_TONE[service.status];
   const latestDeploy = service.recentDeploys[0];
   const canary = service.activeVersion !== service.previousVersion && service.canaryWeightPct > 0;
@@ -71,16 +70,20 @@ export function ServiceCard({
         </div>
         <div className="flex items-center gap-1.5">
           <span className={cn("rounded-md px-1.5 py-0.5 text-[11px] font-medium ring-1", tone.text, tone.ring)}>{tone.label}</span>
-          <button
-            type="button"
-            title={`Ask the Commander to triage ${service.id}`}
-            onClick={() => onInvestigate(service)}
-            disabled={investigating}
-            className="grid size-6 place-items-center rounded-md text-ink-3 transition hover:bg-panel-2 hover:text-ink disabled:opacity-40"
-          >
-            <Radar className="size-3.5" />
-            <span className="sr-only">Triage {service.id}</span>
-          </button>
+          <Tooltip delay={300}>
+            <TooltipTrigger
+              type="button"
+              aria-label={`Triage ${service.id}`}
+              onClick={() => onInvestigate(service)}
+              disabled={investigating}
+              className="grid size-6 place-items-center rounded-md text-ink-3 transition hover:bg-panel-2 hover:text-ink disabled:opacity-40"
+            >
+              <Radar className="size-3.5" aria-hidden />
+            </TooltipTrigger>
+            <TooltipContent side="bottom" sideOffset={6} className="ward-tooltip">
+              {investigating ? "Commander is busy" : `Ask the Commander to triage ${service.id}`}
+            </TooltipContent>
+          </Tooltip>
         </div>
       </header>
 
@@ -121,21 +124,16 @@ export function ServiceCard({
       </div>
 
       {latestDeploy ? (
-        <div className="border-t border-line px-4 py-2.5">
-          <button
-            type="button"
-            onClick={() => setShowDiff((value) => !value)}
-            aria-expanded={showDiff}
-            className="flex w-full items-center gap-2 text-left text-[11.5px]"
-          >
+        <Collapsible className="border-t border-line px-4 py-2.5">
+          <CollapsibleTrigger className="group/diff flex w-full items-center gap-2 text-left text-[11.5px]">
             <GitCommitHorizontal className="size-3.5 shrink-0 text-ink-3" />
             <span className="font-mono text-ink-2">{latestDeploy.commitSha.slice(0, 7)}</span>
             <span className="truncate text-ink-2">{latestDeploy.summary}</span>
             <span className="ml-auto shrink-0 text-ink-3">{formatRelative(latestDeploy.deployedAt)}</span>
-            <ChevronDown className={cn("size-3.5 shrink-0 text-ink-3 transition", showDiff && "rotate-180")} />
-          </button>
-          {showDiff ? (
-            <div className="mt-2">
+            <ChevronDown className="size-3.5 shrink-0 text-ink-3 transition group-data-open/diff:rotate-180" />
+          </CollapsibleTrigger>
+          <CollapsiblePanel className="ward-collapsible">
+            <div className="pt-2">
               <p className="mb-1.5 text-[11px] text-ink-3">
                 <span className="font-mono text-ink-2">{latestDeploy.version}</span> by {latestDeploy.author}
                 {service.recentDeploys.length > 1 ? ` · ${service.recentDeploys.length - 1} earlier deploy${service.recentDeploys.length > 2 ? "s" : ""}` : ""}
@@ -144,61 +142,57 @@ export function ServiceCard({
                 <DiffLines text={latestDeploy.diffPreview} />
               </pre>
             </div>
-          ) : null}
-        </div>
+          </CollapsiblePanel>
+        </Collapsible>
       ) : null}
 
-      <div className="mt-auto border-t border-line px-4 py-2.5">
-        <button
-          type="button"
-          onClick={() => setShowLogs((value) => !value)}
-          aria-expanded={showLogs}
-          className="flex w-full items-center gap-2 text-left text-[11.5px] text-ink-2"
-        >
+      <Collapsible defaultOpen={service.status !== "healthy"} className="mt-auto border-t border-line px-4 py-2.5">
+        <CollapsibleTrigger className="group/logs flex w-full items-center gap-2 text-left text-[11.5px] text-ink-2">
           <SquareTerminal className="size-3.5 text-ink-3" />
           Structured logs
           <span className="font-mono text-ink-3">{service.recentLogs.length}</span>
           {errorCount > 0 ? <span className="rounded bg-crit/10 px-1 font-mono text-[10px] text-crit">{errorCount} err</span> : null}
-          <ChevronDown className={cn("ml-auto size-3.5 text-ink-3 transition", showLogs && "rotate-180")} />
-        </button>
-        {showLogs ? (
+          <ChevronDown className="ml-auto size-3.5 text-ink-3 transition group-data-open/logs:rotate-180" />
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="ward-collapsible">
           <ol className="mt-2 max-h-52 space-y-0.5 overflow-auto font-mono text-[11px]">
             {service.recentLogs.length === 0 ? <li className="text-ink-3">No recent log lines.</li> : null}
             {service.recentLogs.map((log, index) => (
               <LogLine key={`${log.traceId}-${index}`} log={log} />
             ))}
           </ol>
-        ) : null}
-      </div>
+        </CollapsiblePanel>
+      </Collapsible>
     </article>
   );
 }
 
 function LogLine({ log }: { readonly log: ServiceLogEntry }) {
-  const [open, setOpen] = useState(false);
   const hasMeta = log.metadata !== undefined && Object.keys(log.metadata).length > 0;
   return (
     <li>
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex w-full gap-2 rounded px-1 py-0.5 text-left hover:bg-panel-2"
-      >
-        <span className="shrink-0 text-ink-3 tabular">{formatClock(log.timestamp)}</span>
-        <span className={cn("w-9 shrink-0 uppercase", LOG_TONE[log.level])}>{log.level}</span>
-        <span className={cn("min-w-0 flex-1", open ? "whitespace-pre-wrap break-words" : "truncate", log.level === "error" ? "text-ink" : "text-ink-2")}>
-          {log.message}
-        </span>
-      </button>
-      {open ? (
-        <div className="mb-1 ml-1 mt-0.5 rounded border border-line bg-canvas px-2 py-1.5 text-[10.5px] text-ink-3">
-          <p>
-            trace <span className="text-ink-2">{log.traceId}</span>
-          </p>
-          {hasMeta ? <pre className="mt-1 whitespace-pre-wrap break-all text-ink-2">{JSON.stringify(log.metadata, null, 2)}</pre> : null}
-        </div>
-      ) : null}
+      <Collapsible>
+        <CollapsibleTrigger className="group/line flex w-full gap-2 rounded px-1 py-0.5 text-left hover:bg-panel-2">
+          <span className="shrink-0 text-ink-3 tabular">{formatClock(log.timestamp)}</span>
+          <span className={cn("w-9 shrink-0 uppercase", LOG_TONE[log.level])}>{log.level}</span>
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate group-data-open/line:whitespace-pre-wrap group-data-open/line:break-words",
+              log.level === "error" ? "text-ink" : "text-ink-2",
+            )}
+          >
+            {log.message}
+          </span>
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="ward-collapsible">
+          <div className="mb-1 ml-1 mt-0.5 rounded border border-line bg-canvas px-2 py-1.5 text-[10.5px] text-ink-3">
+            <p>
+              trace <span className="text-ink-2">{log.traceId}</span>
+            </p>
+            {hasMeta ? <pre className="mt-1 whitespace-pre-wrap break-all text-ink-2">{JSON.stringify(log.metadata, null, 2)}</pre> : null}
+          </div>
+        </CollapsiblePanel>
+      </Collapsible>
     </li>
   );
 }

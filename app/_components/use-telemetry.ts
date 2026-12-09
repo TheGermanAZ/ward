@@ -1,7 +1,9 @@
 "use client";
 
+import { type QueryKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { track } from "@vercel/analytics";
 import { Effect, Option, Schema } from "effect";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import {
   ClusterStateSchema,
   IncidentsResponseSchema,
@@ -30,6 +32,14 @@ function decodePayload<S extends Decodable>(schema: S, url: string, value: unkno
 const CLUSTER_POLL_MS = 2_500;
 const RECORDS_POLL_MS = 8_000;
 
+/** Query keys for the three telemetry feeds; everything lives under `["ward"]`. */
+export const WARD_QUERY_KEYS = {
+  all: ["ward"] as const,
+  cluster: ["ward", "cluster"] as const,
+  incidents: ["ward", "incidents"] as const,
+  postmortems: ["ward", "postmortems"] as const,
+};
+
 export interface Feed<T> {
   readonly data: T | undefined;
   readonly error: string | undefined;
@@ -37,119 +47,133 @@ export interface Feed<T> {
   readonly lastFetchedAt: number | undefined;
 }
 
-const EMPTY_FEED = { data: undefined, error: undefined, loading: true, lastFetchedAt: undefined } as const;
-
 /**
- * Poll one telemetry route while the tab is visible and decode each response with `schema`. A
- * refresh in flight is aborted by the next one, so a slow response can never overwrite a newer
- * snapshot.
+ * Poll one telemetry route with TanStack Query and decode each response with `schema`. The
+ * query's `AbortSignal` reaches `fetch`, so a cancelled or superseded refetch never lands, and
+ * polling pauses while the tab is hidden (`refetchIntervalInBackground: false` in Providers).
  */
-function usePolledFeed<S extends Decodable>(url: string, schema: S, intervalMs: number) {
+function usePolledFeed<S extends Decodable>(queryKey: QueryKey, url: string, schema: S, intervalMs: number) {
   type T = S["Type"];
-  const [feed, setFeed] = useState<Feed<T>>(EMPTY_FEED);
-  const inflight = useRef<AbortController | null>(null);
+  const queryClient = useQueryClient();
+  const query = useQuery<T, Error>({
+    queryKey,
+    queryFn: async ({ signal }) => decodePayload(schema, url, await getJson<unknown>(url, signal)),
+    refetchInterval: intervalMs,
+    // Telemetry is live state: never serve a cached snapshot as fresh.
+    staleTime: 0,
+  });
 
+  const { refetch } = query;
   const refresh = useCallback(async () => {
-    inflight.current?.abort();
-    const controller = new AbortController();
-    inflight.current = controller;
-    try {
-      const data = await decodePayload(schema, url, await getJson<unknown>(url, controller.signal));
-      if (controller.signal.aborted) return;
-      setFeed({ data, error: undefined, loading: false, lastFetchedAt: Date.now() });
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      setFeed((previous) => ({
-        ...previous,
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
-      }));
-    }
-  }, [url, schema]);
+    await refetch({ cancelRefetch: true });
+  }, [refetch]);
 
-  const replace = useCallback((data: T) => {
-    inflight.current?.abort();
-    setFeed({ data, error: undefined, loading: false, lastFetchedAt: Date.now() });
-  }, []);
+  /** Drop any in-flight fetch, then show `data` at once (it is newer than what was in flight). */
+  const replace = useCallback(
+    async (data: T) => {
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<T>(queryKey, data);
+    },
+    [queryClient, queryKey],
+  );
 
-  useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, intervalMs);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-      inflight.current?.abort();
-    };
-  }, [refresh, intervalMs]);
+  const feed: Feed<T> = {
+    data: query.data,
+    error: query.error ? query.error.message : undefined,
+    loading: query.isPending,
+    lastFetchedAt: query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined,
+  };
 
   return { ...feed, refresh, replace };
 }
 
 export type ChaosName = ContractChaosName;
 
+export interface ChaosResult {
+  readonly action: ChaosName;
+  readonly ok: boolean;
+  readonly message: string;
+  readonly at: number;
+}
+
 export function useTelemetry() {
-  const cluster = usePolledFeed(WARD_ROUTES.cluster, ClusterStateSchema, CLUSTER_POLL_MS);
-  const incidents = usePolledFeed(WARD_ROUTES.incidents, IncidentsResponseSchema, RECORDS_POLL_MS);
-  const postmortems = usePolledFeed(WARD_ROUTES.postmortems, PostmortemsResponseSchema, RECORDS_POLL_MS);
-
-  const [pendingChaos, setPendingChaos] = useState<ChaosName | undefined>();
-  const [chaosResult, setChaosResult] = useState<
-    { readonly action: ChaosName; readonly ok: boolean; readonly message: string; readonly at: number } | undefined
-  >();
-
-  const { refresh: refreshCluster, replace: replaceCluster } = cluster;
-  const { refresh: refreshIncidents } = incidents;
-  const { refresh: refreshPostmortems } = postmortems;
-
-  const refreshAll = useCallback(async () => {
-    await Promise.all([refreshCluster(), refreshIncidents(), refreshPostmortems()]);
-  }, [refreshCluster, refreshIncidents, refreshPostmortems]);
-
-  const runChaos = useCallback(
-    async (body: ChaosAction) => {
-      setPendingChaos(body.action);
-      try {
-        const response = await fetch(WARD_ROUTES.chaos, {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify(body),
-        });
-        const text = await response.text();
-        if (!response.ok) {
-          throw new Error(`${response.status} ${response.statusText}${text ? ` · ${text.slice(0, 160)}` : ""}`);
-        }
-        // The chaos route may answer with the new cluster snapshot; use it at once if so.
-        let parsed: unknown;
-        try {
-          parsed = text ? JSON.parse(text) : undefined;
-        } catch {
-          parsed = undefined;
-        }
-        const snapshot = extractCluster(parsed);
-        if (snapshot) replaceCluster(snapshot);
-        setChaosResult({ action: body.action, ok: true, message: chaosSuccessCopy(body.action), at: Date.now() });
-      } catch (error) {
-        setChaosResult({
-          action: body.action,
-          ok: false,
-          message: error instanceof Error ? error.message : String(error),
-          at: Date.now(),
-        });
-      } finally {
-        setPendingChaos(undefined);
-        void refreshAll();
-      }
-    },
-    [refreshAll, replaceCluster],
+  const queryClient = useQueryClient();
+  const cluster = usePolledFeed(WARD_QUERY_KEYS.cluster, WARD_ROUTES.cluster, ClusterStateSchema, CLUSTER_POLL_MS);
+  const incidents = usePolledFeed(
+    WARD_QUERY_KEYS.incidents,
+    WARD_ROUTES.incidents,
+    IncidentsResponseSchema,
+    RECORDS_POLL_MS,
+  );
+  const postmortems = usePolledFeed(
+    WARD_QUERY_KEYS.postmortems,
+    WARD_ROUTES.postmortems,
+    PostmortemsResponseSchema,
+    RECORDS_POLL_MS,
   );
 
+  const [chaosResult, setChaosResult] = useState<ChaosResult | undefined>();
+
+  const refreshAll = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey: WARD_QUERY_KEYS.all });
+  }, [queryClient]);
+
+  const chaos = useMutation<ClusterState | undefined, Error, ChaosAction>({
+    mutationKey: ["ward", "chaos"],
+    mutationFn: postChaos,
+    onMutate: (body) => {
+      track("chaos_drill_triggered", { action: body.action });
+    },
+    onSuccess: async (snapshot, body) => {
+      // The chaos route may answer with the new cluster snapshot; show it at once if so.
+      if (snapshot) {
+        await queryClient.cancelQueries({ queryKey: WARD_QUERY_KEYS.cluster });
+        queryClient.setQueryData<ClusterState>(WARD_QUERY_KEYS.cluster, snapshot);
+      }
+      setChaosResult({ action: body.action, ok: true, message: chaosSuccessCopy(body.action), at: Date.now() });
+    },
+    onError: (error, body) => {
+      setChaosResult({ action: body.action, ok: false, message: error.message, at: Date.now() });
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: WARD_QUERY_KEYS.all });
+    },
+  });
+
+  const { mutateAsync } = chaos;
+  const runChaos = useCallback(
+    async (body: ChaosAction) => {
+      try {
+        await mutateAsync(body);
+      } catch {
+        // Already surfaced through `chaosResult`.
+      }
+    },
+    [mutateAsync],
+  );
+
+  const pendingChaos: ChaosName | undefined = chaos.isPending ? chaos.variables?.action : undefined;
+
   return { cluster, incidents, postmortems, runChaos, pendingChaos, chaosResult, refreshAll };
+}
+
+async function postChaos(body: ChaosAction): Promise<ClusterState | undefined> {
+  const response = await fetch(WARD_ROUTES.chaos, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`${response.status} ${response.statusText}${text ? ` · ${text.slice(0, 160)}` : ""}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = text ? JSON.parse(text) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  return extractCluster(parsed);
 }
 
 const decodeClusterOption = Schema.decodeUnknownOption(ClusterStateSchema);

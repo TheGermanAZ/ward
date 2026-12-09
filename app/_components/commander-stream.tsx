@@ -2,16 +2,35 @@
 
 import { activeTurn, activity } from "eve/events";
 import type { EveMessage, EveMessagePart, EveToolPart, UseEveAgentReturn } from "eve/react";
-import { Brain, ChevronRight, Cpu, LoaderCircle, Plus, Send, Sparkles, Square, Wrench } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { ApprovalCard } from "./approval-card";
-import { Markdown } from "./markdown";
-import { cn, previewJson } from "./util";
+import { Cpu, Plus, Send, Sparkles, Square, TriangleAlert } from "lucide-react";
+import { useMemo, useState } from "react";
+import { CodeBlock } from "@/components/ai-elements/code-block";
+import {
+  Conversation,
+  ConversationContent,
+  ConversationEmptyState,
+  ConversationScrollButton,
+} from "@/components/ai-elements/conversation";
+import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message";
+import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-elements/reasoning";
+import { Shimmer } from "@/components/ai-elements/shimmer";
+import { Suggestion, Suggestions } from "@/components/ai-elements/suggestion";
+import { Terminal } from "@/components/ai-elements/terminal";
+import { Tool, ToolContent, ToolHeader, ToolInput, ToolOutput } from "@/components/ai-elements/tool";
+import { isEveToolLive, mapEveToolState } from "@/components/ai-elements/tool-state";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
+import { splitJsonRenderSegments } from "../_lib/gen-ui";
+import { ApprovalCard, type RespondFn } from "./approval-card";
+import { GenUiRenderer } from "./gen-ui-renderer";
+import { previewJson } from "./util";
 
-const QUICK_PROMPTS: readonly string[] = [
+const SUGGESTIONS: readonly string[] = [
   "Summarize the current blast radius across all 4 services.",
   "Which deploy is the most likely root cause, and why?",
   "Draft the postmortem for the last resolved incident.",
+  "Show the incident briefing as a json-render card.",
 ];
 
 export function CommanderStream({
@@ -23,25 +42,17 @@ export function CommanderStream({
 }) {
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | undefined>();
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
 
   const resuming = agent.status === "resuming";
   const turn = activeTurn(agent.view);
   const current = activity(agent.view);
   const busy = agent.status === "busy" || turn !== undefined;
 
-  useEffect(() => {
-    const element = scrollRef.current;
-    if (element && stickToBottom.current) element.scrollTop = element.scrollHeight;
-  }, [agent.messages]);
-
   async function submit(text: string) {
     const message = text.trim();
     if (!message || resuming) return;
     setSendError(undefined);
     setDraft("");
-    stickToBottom.current = true;
     try {
       await agent.send(message);
     } catch (error) {
@@ -50,8 +61,7 @@ export function CommanderStream({
     }
   }
 
-  const respond = (answers: ReadonlyArray<{ interactionId: string; optionId?: string; text?: string }>) =>
-    agent.respond(answers.map((answer) => ({ ...answer })));
+  const respond: RespondFn = (answers) => agent.respond(answers.map((answer) => ({ ...answer })));
 
   return (
     <section aria-label="Commander stream" className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-line bg-panel">
@@ -65,63 +75,61 @@ export function CommanderStream({
         </div>
         <div className="ml-auto flex items-center gap-1">
           {turn !== undefined ? (
-            <button
+            <Button
               type="button"
+              variant="outline"
+              size="xs"
               onClick={() => void agent.cancel().catch((error: unknown) => setSendError(String(error)))}
-              className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:border-crit/40 hover:text-crit"
+              className="border-line bg-transparent text-[11px] text-ink-2 hover:border-crit/40 hover:bg-transparent hover:text-crit dark:bg-transparent"
             >
               <Square className="size-3" /> Stop
-            </button>
+            </Button>
           ) : null}
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="xs"
             onClick={onNewInvestigation}
             title="Start a fresh Commander session"
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-ink-3 hover:bg-panel-2 hover:text-ink"
+            className="text-[11px] text-ink-3 hover:bg-panel-2 hover:text-ink"
           >
             <Plus className="size-3" /> New
-          </button>
+          </Button>
         </div>
       </header>
 
-      <div
-        ref={scrollRef}
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          stickToBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
-        }}
-        className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4"
-      >
-        {agent.messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 py-10 text-center">
-            <p className="text-[13px] font-medium text-ink">No investigation running</p>
-            <p className="max-w-[300px] text-[12px] text-ink-3">
-              Start a chaos drill, then press <span className="text-ink-2">Investigate active incident</span>. The Commander triages all
-              four services in Code Mode and asks you before it rolls anything back.
-            </p>
-            <div className="mt-2 flex flex-col gap-1.5">
-              {QUICK_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  disabled={resuming}
-                  onClick={() => void submit(prompt)}
-                  className="rounded-md border border-line px-3 py-1.5 text-left text-[12px] text-ink-2 transition hover:border-line-strong hover:text-ink"
-                >
-                  {prompt}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          agent.messages.map((message) => <MessageView key={message.id} message={message} respond={respond} disabled={resuming} />)
-        )}
-        {busy && current.kind === "thinking" ? (
-          <p className="flex items-center gap-2 font-mono text-[11px] text-ink-3">
-            <LoaderCircle className="size-3 animate-spin" /> thinking…
-          </p>
-        ) : null}
-      </div>
+      <Conversation className="min-h-0">
+        <ConversationContent className="gap-4 px-4 py-4">
+          {agent.messages.length === 0 ? (
+            <ConversationEmptyState className="py-10">
+              <p className="text-[13px] font-medium text-ink">No investigation running</p>
+              <p className="max-w-[300px] text-[12px] text-ink-3">
+                Start a chaos drill, then press <span className="text-ink-2">Investigate active incident</span>. The Commander triages all
+                four services in Code Mode and asks you before it rolls anything back.
+              </p>
+              <Suggestions className="mt-2 flex-col items-stretch">
+                {SUGGESTIONS.map((prompt) => (
+                  <Suggestion
+                    key={prompt}
+                    suggestion={prompt}
+                    disabled={resuming}
+                    onClick={(text) => void submit(text)}
+                    className="h-auto justify-start whitespace-normal rounded-md border-line bg-transparent px-3 py-1.5 text-left text-[12px] font-normal text-ink-2 hover:border-line-strong hover:bg-transparent hover:text-ink dark:bg-transparent"
+                  />
+                ))}
+              </Suggestions>
+            </ConversationEmptyState>
+          ) : (
+            agent.messages.map((message) => <MessageView key={message.id} message={message} respond={respond} disabled={resuming} />)
+          )}
+          {busy && current.kind === "thinking" ? (
+            <Shimmer as="p" duration={1.4} className="font-mono text-[11px]">
+              thinking…
+            </Shimmer>
+          ) : null}
+        </ConversationContent>
+        <ConversationScrollButton className="size-7 border-line bg-panel-2" />
+      </Conversation>
 
       {agent.error || sendError ? (
         <p className="border-t border-crit/30 bg-crit/5 px-4 py-2 font-mono text-[11px] text-crit">
@@ -137,7 +145,7 @@ export function CommanderStream({
         }}
       >
         <div className="flex items-end gap-2 rounded-lg border border-line bg-canvas px-2.5 py-2 focus-within:border-line-strong">
-          <textarea
+          <Textarea
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => {
@@ -148,17 +156,19 @@ export function CommanderStream({
             }}
             disabled={resuming}
             rows={1}
+            aria-label="Message the Commander"
             placeholder={resuming ? "Reattaching to session…" : busy ? "Steer the Commander…" : "Ask the Commander…"}
-            className="max-h-32 min-h-[22px] flex-1 resize-none bg-transparent text-[13px] text-ink placeholder:text-ink-3 focus:outline-none"
+            className="max-h-32 min-h-[22px] flex-1 resize-none rounded-none border-0 bg-transparent p-0 text-[13px] text-ink shadow-none placeholder:text-ink-3 focus-visible:ring-0 dark:bg-transparent md:text-[13px]"
           />
-          <button
+          <Button
             type="submit"
+            size="icon-xs"
             disabled={resuming || draft.trim().length === 0}
-            className="grid size-7 shrink-0 place-items-center rounded-md bg-ink text-canvas transition disabled:opacity-30"
+            className="size-7 shrink-0 bg-ink text-canvas hover:bg-ink/90 disabled:opacity-30"
           >
             <Send className="size-3.5" />
             <span className="sr-only">Send</span>
-          </button>
+          </Button>
         </div>
         <p className="mt-1.5 px-0.5 font-mono text-[10px] text-ink-3">
           {busy ? "A message now steers the running turn." : "Enter to send · Shift+Enter for a newline"}
@@ -195,34 +205,36 @@ function MessageView({
   disabled,
 }: {
   readonly message: EveMessage;
-  readonly respond: Parameters<typeof ApprovalCard>[0]["respond"];
+  readonly respond: RespondFn;
   readonly disabled: boolean;
 }) {
   if (message.role === "user") {
     const text = message.parts.map((part) => (part.type === "text" ? part.text : "")).join("\n");
     return (
-      <div className="flex justify-end">
-        <div
+      <Message from="user" className="max-w-[88%]">
+        <MessageContent
           className={cn(
-            "max-w-[88%] rounded-lg rounded-br-sm border border-line-strong bg-panel-2 px-3 py-2 text-[12.5px] text-ink",
+            "rounded-lg rounded-br-sm border border-line-strong bg-panel-2 px-3 py-2 text-[12.5px] text-ink group-[.is-user]:bg-panel-2 group-[.is-user]:px-3 group-[.is-user]:py-2",
             message.metadata?.status === "failed" && "border-crit/40",
             message.metadata?.status === "submitted" && "opacity-70",
           )}
         >
-          <p className="mb-0.5 font-mono text-[9.5px] uppercase tracking-wider text-ink-3">Operator</p>
+          <p className="font-mono text-[9.5px] uppercase tracking-wider text-ink-3">Operator</p>
           <p className="whitespace-pre-wrap">{text}</p>
-          {message.metadata?.status === "failed" ? <p className="mt-1 text-[11px] text-crit">Failed to send.</p> : null}
-        </div>
-      </div>
+          {message.metadata?.status === "failed" ? <p className="text-[11px] text-crit">Failed to send.</p> : null}
+        </MessageContent>
+      </Message>
     );
   }
 
   return (
-    <div className="space-y-2">
-      {message.parts.map((part, index) => (
-        <PartView key={partKey(part, index)} part={part} respond={respond} disabled={disabled} />
-      ))}
-    </div>
+    <Message from="assistant" className="max-w-full">
+      <MessageContent className="gap-2">
+        {message.parts.map((part, index) => (
+          <PartView key={partKey(part, index)} part={part} respond={respond} disabled={disabled} />
+        ))}
+      </MessageContent>
+    </Message>
   );
 }
 
@@ -239,19 +251,19 @@ function PartView({
   disabled,
 }: {
   readonly part: EveMessagePart;
-  readonly respond: Parameters<typeof ApprovalCard>[0]["respond"];
+  readonly respond: RespondFn;
   readonly disabled: boolean;
 }) {
   switch (part.type) {
     case "text":
-      return (
-        <div className="text-[13px]">
-          <Markdown source={part.text} compact />
-          {part.state === "streaming" ? <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-ink-2 align-middle" /> : null}
-        </div>
-      );
+      return <ReplyText text={part.text} streaming={part.state === "streaming"} />;
     case "reasoning":
-      return <ReasoningView text={part.text} streaming={part.state === "streaming"} />;
+      return (
+        <Reasoning isStreaming={part.state === "streaming"} defaultOpen={false} className="rounded-md border border-line/70 bg-panel-2/30 px-2.5 py-1.5">
+          <ReasoningTrigger className="font-mono text-[10.5px] uppercase tracking-wider text-ink-3 hover:text-ink-2 [&_svg]:size-3" />
+          <ReasoningContent className="mt-2 border-t border-line/70 pt-2 text-[12px] leading-relaxed text-ink-3">{part.text}</ReasoningContent>
+        </Reasoning>
+      );
     case "tool":
       if (part.hidden || part.kind === "control") {
         return part.interaction ? (
@@ -260,7 +272,7 @@ function PartView({
       }
       return (
         <div className="space-y-2">
-          <ToolBadge part={part} />
+          <ToolCall part={part} />
           {part.interaction ? (
             <ApprovalCard interaction={part.interaction} callName={part.name} callInput={part.input} respond={respond} disabled={disabled} />
           ) : null}
@@ -289,80 +301,99 @@ function PartView({
   }
 }
 
-function ReasoningView({ text, streaming }: { readonly text: string; readonly streaming: boolean }) {
-  const [open, setOpen] = useState(false);
+/** A reply's text: Markdown through Streamdown, with any ```json-render fences rendered as live cards. */
+function ReplyText({ text, streaming }: { readonly text: string; readonly streaming: boolean }) {
+  // Re-split only when the text changes; each closed fence is decoded once per change.
+  const segments = useMemo(() => splitJsonRenderSegments(text), [text]);
   return (
-    <div className="rounded-md border border-line/70 bg-panel-2/30">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left font-mono text-[10.5px] uppercase tracking-wider text-ink-3 hover:text-ink-2"
-      >
-        <Brain className={cn("size-3", streaming && "animate-pulse text-violet")} />
-        {streaming ? "Reasoning…" : "Reasoning"}
-        <ChevronRight className={cn("ml-auto size-3 transition", open && "rotate-90")} />
-      </button>
-      {open ? <p className="whitespace-pre-wrap border-t border-line/70 px-2.5 py-2 text-[12px] leading-relaxed text-ink-3">{text}</p> : null}
+    <div className="space-y-2 text-[13px]">
+      {segments.map((segment, index) => {
+        const last = index === segments.length - 1;
+        switch (segment.kind) {
+          case "markdown":
+            return (
+              <MessageResponse key={index} isAnimating={streaming && last} className="ward-markdown text-[13px] leading-relaxed text-ink-2">
+                {segment.text}
+              </MessageResponse>
+            );
+          case "spec":
+            return <GenUiRenderer key={index} spec={segment.spec} loading={streaming && last} />;
+          case "invalid-spec":
+            return (
+              <div key={index} className="space-y-1.5 rounded-md border border-warn/40 bg-warn/5 p-2">
+                <p className="flex items-center gap-1.5 font-mono text-[10.5px] text-warn">
+                  <TriangleAlert className="size-3" /> json-render spec rejected: {segment.error}
+                </p>
+                <CodeBlock code={segment.raw} language="json" className="max-h-40 overflow-auto text-[11px]" />
+              </div>
+            );
+        }
+      })}
     </div>
   );
 }
-
-const TOOL_STATE_TONE: Record<string, string> = {
-  streaming: "text-info border-info/30",
-  requested: "text-info border-info/30",
-  running: "text-info border-info/30",
-  approval: "text-warn border-warn/40",
-  blocked: "text-warn border-warn/40",
-  completed: "text-ok border-ok/30",
-  failed: "text-crit border-crit/40",
-  rejected: "text-crit border-crit/40",
-  cancelled: "text-ink-3 border-line",
-};
 
 const CODE_MODE = /code|workflow|bash|sandbox|script|vm/i;
 
-function ToolBadge({ part }: { readonly part: EveToolPart }) {
-  const [open, setOpen] = useState(false);
-  const live = part.state === "streaming" || part.state === "requested" || part.state === "running";
+/** One tool call as an AI Elements `Tool`; Code Mode output goes to a `Terminal`. */
+function ToolCall({ part }: { readonly part: EveToolPart }) {
   const codeMode = CODE_MODE.test(part.name);
-  const tone = TOOL_STATE_TONE[part.state] ?? "text-ink-3 border-line";
+  const live = isEveToolLive(part.state);
+  const errorText = part.error ? `${part.error.code}: ${part.error.message}` : undefined;
+  const terminalOutput = codeMode && part.output !== undefined ? terminalTextOf(part.output) : undefined;
 
   return (
-    <div className="rounded-md border border-line bg-canvas/60">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left"
-      >
-        {part.kind === "agent" ? <Sparkles className="size-3 text-violet" /> : codeMode ? <Cpu className="size-3 text-violet" /> : <Wrench className="size-3 text-ink-3" />}
-        <span className="truncate font-mono text-[11.5px] text-ink">{part.label || part.name}</span>
-        {codeMode ? <span className="rounded bg-violet/15 px-1 font-mono text-[9.5px] uppercase tracking-wider text-violet">code mode</span> : null}
-        {part.kind === "agent" ? <span className="rounded bg-violet/15 px-1 font-mono text-[9.5px] uppercase tracking-wider text-violet">subagent</span> : null}
-        <span className={cn("ml-auto inline-flex items-center gap-1 rounded border px-1.5 font-mono text-[10px]", tone)}>
-          {live ? <LoaderCircle className="size-2.5 animate-spin" /> : null}
-          {part.state}
-        </span>
-        <ChevronRight className={cn("size-3 text-ink-3 transition", open && "rotate-90")} />
-      </button>
-      {open ? (
-        <div className="space-y-2 border-t border-line px-2.5 py-2 font-mono text-[10.5px]">
-          <IoBlock label="input" value={part.state === "streaming" ? part.inputText : part.input} />
-          {part.output !== undefined ? <IoBlock label="output" value={part.output} /> : null}
-          {part.error ? <IoBlock label="error" value={part.error} tone="text-crit" /> : null}
-        </div>
-      ) : null}
-    </div>
+    <Tool className="border-line bg-canvas/60">
+      <ToolHeader
+        type={`tool-${part.name}`}
+        title={part.label || part.name}
+        state={mapEveToolState(part.state)}
+        icon={
+          part.kind === "agent" ? (
+            <Sparkles className="size-3 text-violet" />
+          ) : codeMode ? (
+            <Cpu className="size-3 text-violet" />
+          ) : undefined
+        }
+        badges={
+          <>
+            {codeMode ? (
+              <span className="rounded bg-violet/15 px-1 font-mono text-[9.5px] uppercase tracking-wider text-violet">code mode</span>
+            ) : null}
+            {part.kind === "agent" ? (
+              <span className="rounded bg-violet/15 px-1 font-mono text-[9.5px] uppercase tracking-wider text-violet">subagent</span>
+            ) : null}
+          </>
+        }
+      />
+      <ToolContent className="border-line">
+        <ToolInput input={part.state === "streaming" ? part.inputText : part.input} isAnimating={part.state === "streaming"} />
+        {terminalOutput !== undefined ? (
+          <div className="space-y-1.5 p-2.5 pt-0">
+            <h4 className="font-mono text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Code Mode output</h4>
+            <Terminal output={terminalOutput} isStreaming={live} />
+            {errorText ? <p className="font-mono text-[11px] text-crit">{errorText}</p> : null}
+          </div>
+        ) : (
+          <ToolOutput output={part.output} errorText={errorText} />
+        )}
+      </ToolContent>
+    </Tool>
   );
 }
 
-function IoBlock({ label, value, tone = "text-ink-2" }: { readonly label: string; readonly value: unknown; readonly tone?: string }) {
-  const text = previewJson(value);
-  return (
-    <div>
-      <p className="mb-0.5 uppercase tracking-wider text-ink-3">{label}</p>
-      <pre className={cn("max-h-48 overflow-auto whitespace-pre-wrap break-all rounded border border-line bg-canvas p-1.5", tone)}>{text || "—"}</pre>
-    </div>
-  );
+/**
+ * The console text of a Code Mode result: its stdout / log reduction when it has one, else the
+ * result as bounded JSON.
+ */
+export function terminalTextOf(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (output && typeof output === "object" && !Array.isArray(output)) {
+    const record = output as Record<string, unknown>;
+    const streams = ["stdout", "logs", "log", "output", "stderr"]
+      .map((key) => record[key])
+      .filter((value): value is string => typeof value === "string" && value.length > 0);
+    if (streams.length > 0) return streams.join("\n");
+  }
+  return previewJson(output, 4000);
 }

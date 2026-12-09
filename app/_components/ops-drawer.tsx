@@ -1,19 +1,27 @@
 "use client";
 
-import { ArrowRight, Bell, Cloud, ExternalLink, FileText, HardDrive, Radar, Radio, RefreshCw, Siren, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer";
+import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
+import { ArrowRight, Bell, Cloud, ExternalLink, FileText, HardDrive, LayoutDashboard, Radar, Radio, RefreshCw, Siren, X } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
 import type {
+  ClusterState,
   IncidentRecord,
   IncidentsResponse,
   PostmortemRecord,
   PostmortemsResponse,
   SubscriptionSummary,
 } from "@/lib/contracts";
+import { buildIncidentBriefingSpec } from "../_lib/gen-ui";
+import { GenUiRenderer } from "./gen-ui-renderer";
 import type { Feed } from "./use-telemetry";
 import { Markdown } from "./markdown";
 import { cn, formatRelative } from "./util";
 
-export type DrawerTab = "subscriptions" | "incidents" | "postmortems";
+export type DrawerTab = "subscriptions" | "incidents" | "postmortems" | "briefing";
+
+const DRAWER_TABS: readonly DrawerTab[] = ["subscriptions", "incidents", "postmortems", "briefing"];
 
 const EVENT_COPY: Record<SubscriptionSummary["eventName"], { readonly label: string; readonly tone: string }> = {
   "deploy.canary_update": { label: "Canary update", tone: "text-info" },
@@ -21,11 +29,17 @@ const EVENT_COPY: Record<SubscriptionSummary["eventName"], { readonly label: str
   "slo.recovered": { label: "SLO recovered", tone: "text-ok" },
 };
 
+/**
+ * The ops log: a right-side ui-sdk `Drawer` holding ui-sdk `Tabs` for listeners, incidents,
+ * postmortems and the generative incident briefing. The drawer owns focus, Escape, outside
+ * presses and swipe-to-close; Escape inside an open postmortem steps back to the list first.
+ */
 export function OpsDrawer({
   open,
   tab,
   onTab,
   onClose,
+  cluster,
   subscriptions,
   incidents,
   postmortems,
@@ -38,6 +52,7 @@ export function OpsDrawer({
   readonly tab: DrawerTab;
   readonly onTab: (tab: DrawerTab) => void;
   readonly onClose: () => void;
+  readonly cluster: ClusterState | undefined;
   readonly subscriptions: readonly SubscriptionSummary[];
   readonly incidents: Feed<IncidentsResponse>;
   readonly postmortems: Feed<PostmortemsResponse>;
@@ -47,70 +62,76 @@ export function OpsDrawer({
   readonly currentSessionId: string | undefined;
 }) {
   const [selected, setSelected] = useState<PostmortemRecord | undefined>();
-  const panelRef = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        if (selected) setSelected(undefined);
-        else onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    panelRef.current?.focus();
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, selected, onClose]);
-
-  if (!open) return null;
 
   const incidentList = incidents.data?.incidents ?? [];
   const postmortemList = postmortems.data?.postmortems ?? [];
   const openIncidents = incidentList.filter((incident) => incident.status !== "resolved").length;
   const activeSubs = subscriptions.filter((sub) => sub.active).length;
+  const postmortemIncidentIds = useMemo(() => new Set(postmortemList.map((pm) => pm.incidentId)), [postmortemList]);
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end">
-      <button type="button" aria-label="Close ops log" onClick={onClose} className="absolute inset-0 bg-black/50 backdrop-blur-[2px]" />
-      <aside
-        ref={panelRef}
-        tabIndex={-1}
-        aria-label="Ops log"
-        className="relative flex h-full w-full max-w-[560px] animate-drawer-in flex-col border-l border-line bg-panel outline-none"
+    <Drawer
+      side="right"
+      open={open}
+      onOpenChange={(next, details) => {
+        if (next) return;
+        if (details.reason === "escape-key" && selected) {
+          details.cancel();
+          setSelected(undefined);
+          return;
+        }
+        onClose();
+      }}
+    >
+      <DrawerBackdrop className="bg-black/50 backdrop-blur-[2px]" />
+      <DrawerContent
+        initialFocus="content"
+        className="flex h-full w-full max-w-[560px] flex-col border-l border-line bg-panel text-ink outline-none"
       >
         <header className="flex items-center gap-2 border-b border-line px-4 py-3">
-          <p className="font-mono text-[10.5px] uppercase tracking-[0.18em] text-ink-3">Ops log</p>
-          <button
+          <DrawerTitle className="font-mono text-[10.5px] font-normal uppercase tracking-[0.18em] text-ink-3">Ops log</DrawerTitle>
+          <DrawerDescription className="sr-only">Commander listeners, incidents, postmortems and the live incident briefing.</DrawerDescription>
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-xs"
             onClick={onRefresh}
             title="Refresh incidents, postmortems, and subscriptions"
-            className="ml-auto grid size-7 place-items-center rounded-md text-ink-3 hover:bg-panel-2 hover:text-ink"
+            className="ml-auto text-ink-3 hover:bg-panel-2 hover:text-ink"
           >
             <RefreshCw className="size-3.5" />
-          </button>
-          <button type="button" onClick={onClose} title="Close (Esc)" className="grid size-7 place-items-center rounded-md text-ink-3 hover:bg-panel-2 hover:text-ink">
+            <span className="sr-only">Refresh</span>
+          </Button>
+          <DrawerClose
+            title="Close (Esc)"
+            aria-label="Close ops log"
+            className="grid size-7 place-items-center rounded-md text-ink-3 hover:bg-panel-2 hover:text-ink"
+          >
             <X className="size-4" />
-          </button>
+          </DrawerClose>
         </header>
 
-        <nav className="flex gap-1 border-b border-line px-3 pt-2" role="tablist">
-          <Tab active={tab === "subscriptions"} onClick={() => onTab("subscriptions")} icon={<Radio className="size-3.5" />} label="Subscriptions" count={activeSubs} />
-          <Tab active={tab === "incidents"} onClick={() => onTab("incidents")} icon={<Siren className="size-3.5" />} label="Incidents" count={openIncidents} alert={openIncidents > 0} />
-          <Tab
-            active={tab === "postmortems"}
-            onClick={() => {
-              onTab("postmortems");
-              setSelected(undefined);
-            }}
-            icon={<FileText className="size-3.5" />}
-            label="Postmortems"
-            count={postmortemList.length}
-          />
-        </nav>
+        <Tabs
+          value={tab}
+          onValueChange={(next) => {
+            if (next === null || !isDrawerTab(next)) return;
+            if (next === "postmortems") setSelected(undefined);
+            onTab(next);
+          }}
+          className="flex min-h-0 flex-1 flex-col"
+        >
+          <TabsList aria-label="Ops log sections" className="relative flex gap-1 overflow-x-auto border-b border-line px-3 pt-2">
+            <TabButton value="subscriptions" icon={<Radio className="size-3.5" />} label="Subscriptions" count={activeSubs} />
+            <TabButton value="incidents" icon={<Siren className="size-3.5" />} label="Incidents" count={openIncidents} alert={openIncidents > 0} />
+            <TabButton value="postmortems" icon={<FileText className="size-3.5" />} label="Postmortems" count={postmortemList.length} />
+            <TabButton value="briefing" icon={<LayoutDashboard className="size-3.5" />} label="Generative Briefing" />
+            <TabsIndicator className="absolute bottom-0 left-(--active-tab-left) h-0.5 w-(--active-tab-width) hidden bg-ink transition-[left,width] duration-200 data-visible:block" />
+          </TabsList>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">
-          {tab === "subscriptions" ? <SubscriptionsPanel subscriptions={subscriptions} /> : null}
-          {tab === "incidents" ? (
+          <TabsPanel value="subscriptions" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
+            <SubscriptionsPanel subscriptions={subscriptions} />
+          </TabsPanel>
+          <TabsPanel value="incidents" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
             <IncidentsPanel
               feed={incidents}
               onInvestigate={onInvestigateIncident}
@@ -123,52 +144,75 @@ export function OpsDrawer({
                   onTab("postmortems");
                 }
               }}
-              postmortemIncidentIds={new Set(postmortemList.map((pm) => pm.incidentId))}
+              postmortemIncidentIds={postmortemIncidentIds}
             />
-          ) : null}
-          {tab === "postmortems" ? (
-            selected ? (
+          </TabsPanel>
+          <TabsPanel value="postmortems" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
+            {selected ? (
               <PostmortemView postmortem={selected} onBack={() => setSelected(undefined)} />
             ) : (
               <PostmortemList feed={postmortems} onSelect={setSelected} />
-            )
-          ) : null}
-        </div>
-      </aside>
-    </div>
+            )}
+          </TabsPanel>
+          <TabsPanel value="briefing" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
+            <BriefingPanel cluster={cluster} incidents={incidentList} />
+          </TabsPanel>
+        </Tabs>
+      </DrawerContent>
+    </Drawer>
   );
 }
 
-function Tab({
-  active,
-  onClick,
+function isDrawerTab(value: string): value is DrawerTab {
+  return (DRAWER_TABS as readonly string[]).includes(value);
+}
+
+function TabButton({
+  value,
   icon,
   label,
   count,
   alert = false,
 }: {
-  readonly active: boolean;
-  readonly onClick: () => void;
+  readonly value: DrawerTab;
   readonly icon: ReactNode;
   readonly label: string;
-  readonly count: number;
+  readonly count?: number;
   readonly alert?: boolean;
 }) {
   return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      onClick={onClick}
+    <TabsTab
+      value={value}
       className={cn(
-        "-mb-px inline-flex items-center gap-1.5 border-b-2 px-2.5 pb-2 pt-1 text-[12.5px] transition",
-        active ? "border-ink text-ink" : "border-transparent text-ink-3 hover:text-ink-2",
+        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 pb-2 pt-1 text-[12.5px] text-ink-3 transition outline-none",
+        "hover:text-ink-2 data-selected:text-ink focus-visible:text-ink",
       )}
     >
       {icon}
       {label}
-      <span className={cn("rounded px-1 font-mono text-[10px] tabular", alert ? "bg-crit/15 text-crit" : "bg-panel-2 text-ink-3")}>{count}</span>
-    </button>
+      {count !== undefined ? (
+        <span className={cn("rounded px-1 font-mono text-[10px] tabular", alert ? "bg-crit/15 text-crit" : "bg-panel-2 text-ink-3")}>{count}</span>
+      ) : null}
+    </TabsTab>
+  );
+}
+
+/** The live json-render briefing, rebuilt from telemetry on every poll. */
+export function BriefingPanel({
+  cluster,
+  incidents,
+}: {
+  readonly cluster: ClusterState | undefined;
+  readonly incidents: readonly IncidentRecord[];
+}) {
+  const spec = useMemo(() => buildIncidentBriefingSpec(cluster, incidents), [cluster, incidents]);
+  return (
+    <div className="space-y-2">
+      <p className="font-mono text-[10.5px] text-ink-3">
+        Generated with json-render from live telemetry · every element Effect-Schema validated
+      </p>
+      <GenUiRenderer spec={spec} className="[&_[data-slot=card]]:border-line [&_[data-slot=card]]:bg-panel-2/40" />
+    </div>
   );
 }
 

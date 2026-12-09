@@ -9,6 +9,7 @@ import { CommanderStream } from "./commander-stream";
 import { OpsDrawer, type DrawerTab } from "./ops-drawer";
 import { ServiceGrid } from "./service-grid";
 import { StatusBar } from "./status-bar";
+import { useUiAgentBridge } from "./ui-agent-bridge";
 import { useTelemetry } from "./use-telemetry";
 import { SERVICE_ORDER } from "./util";
 
@@ -21,6 +22,7 @@ function writeSessionToUrl(sessionId: string | undefined) {
 
 export function WarRoom({ initialSessionId }: { readonly initialSessionId: string | undefined }) {
   const telemetry = useTelemetry();
+  useUiAgentBridge();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("incidents");
 
@@ -136,6 +138,7 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
         tab={drawerTab}
         onTab={setDrawerTab}
         onClose={() => setDrawerOpen(false)}
+        cluster={cluster}
         subscriptions={cluster?.subscriptions ?? []}
         incidents={telemetry.incidents}
         postmortems={telemetry.postmortems}

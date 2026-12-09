@@ -139,6 +139,23 @@ its Effect program there; typed failures a retry cannot fix (`IncidentNotFoundEr
 stay retryable. Regular tools, the telemetry channel, the hook and both schedules run Effect programs
 directly.
 
+## Frontend stack
+
+The war-room dashboard (`app/`) is a Next.js 16 app that deploys with the agent as one project.
+
+| Concern | Implementation |
+| --- | --- |
+| Data fetching | TanStack Query in `app/_components/use-telemetry.ts`: `useQuery` polls the feeds, and `useMutation` runs chaos drills with optimistic cluster snapshot updates. Responses are decoded with Effect `Schema`. |
+| Components | 12 `shadcn/ui` primitives and 9 AI Elements: `Conversation`, `Message`, `Reasoning`, `Tool`, `Confirmation`, `Suggestions`, `Terminal`, `CodeBlock`, `Shimmer`. |
+| Markdown | `Streamdown` with `@streamdown/code` and `@streamdown/mermaid` replaces the custom parser in `app/_components/markdown.tsx`. |
+| UI SDK | `@ui-sdk/react` `Drawer`, `Tabs`, `Tooltip`, and `Collapsible`, plus the WebMCP `ui-agent-bridge.ts`. Its `data-agent-confirm` and `data-agent-hidden` attributes are safety guards. |
+| Generative UI | `@json-render/shadcn` renders the Incident & Blast-Radius Briefing Card. Inline ```` ```json-render ```` fences render the same way. |
+| Analytics | `@vercel/analytics` events `chaos_drill_triggered` and `rollback_decision`, plus `@vercel/speed-insights`. |
+
+**Test totals:** 77 Vitest tests across 6 test files, including `tests/frontend-ui.test.ts`.
+
+**Podman hosts:** prefix local `eve` commands with `EVE_DOCKER_PATH=/nonexistent/docker` when Podman lacks `policy.json`.
+
 ## Local quickstart
 
 Requires Node 26 and pnpm.

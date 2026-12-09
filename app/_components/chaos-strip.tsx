@@ -1,5 +1,6 @@
 "use client";
 
+import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip";
 import { Flame, HeartPulse, LoaderCircle, Radar, Rocket, RotateCcw, Zap } from "lucide-react";
 import type { ReactNode } from "react";
 import type { ChaosAction } from "@/lib/contracts";
@@ -76,25 +77,28 @@ export function ChaosStrip({
           <p className="font-mono text-[10.5px] uppercase tracking-[0.18em] text-ink-3">Chaos drill</p>
         </div>
 
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap gap-1.5" data-agent-confirm="Injects a fault into, or resets, the live cluster">
           {CHAOS_BUTTONS.map((button) => {
             const busy = pending === button.action.action;
             return (
-              <button
-                key={button.action.action}
-                type="button"
-                title={button.hint}
-                disabled={pending !== undefined}
-                onClick={() => onChaos(button.action)}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-md border border-line bg-panel-2 px-2.5 py-1.5 text-[12px] font-medium text-ink-2 transition",
-                  "disabled:cursor-not-allowed disabled:opacity-50",
-                  TONE[button.tone],
-                )}
-              >
-                {busy ? <LoaderCircle className="size-3.5 animate-spin" /> : button.icon}
-                {button.label}
-              </button>
+              <Tooltip key={button.action.action} delay={400}>
+                <TooltipTrigger
+                  type="button"
+                  disabled={pending !== undefined}
+                  onClick={() => onChaos(button.action)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-md border border-line bg-panel-2 px-2.5 py-1.5 text-[12px] font-medium text-ink-2 transition",
+                    "disabled:cursor-not-allowed disabled:opacity-50",
+                    TONE[button.tone],
+                  )}
+                >
+                  {busy ? <LoaderCircle className="size-3.5 animate-spin" /> : button.icon}
+                  {button.label}
+                </TooltipTrigger>
+                <TooltipContent side="bottom" sideOffset={6} className="ward-tooltip">
+                  {button.hint}
+                </TooltipContent>
+              </Tooltip>
             );
           })}
         </div>
@@ -110,21 +114,26 @@ export function ChaosStrip({
               {result.ok ? "✓" : "✕"} {result.message}
             </p>
           ) : null}
-          <button
-            type="button"
-            onClick={onInvestigate}
-            disabled={investigating}
-            className={cn(
-              "group relative inline-flex items-center gap-2 overflow-hidden rounded-md bg-ink px-3.5 py-1.5 text-[12.5px] font-semibold text-canvas shadow-[0_0_0_1px_rgb(255_255_255/0.1),0_8px_24px_-8px_rgb(82_168_255/0.6)] transition",
-              "hover:bg-white disabled:cursor-not-allowed disabled:opacity-60",
-            )}
-          >
-            {investigating ? <LoaderCircle className="size-4 animate-spin" /> : <Radar className="size-4" />}
-            {investigating ? "Commander investigating…" : "Investigate active incident"}
-            {activeIncidentId && !investigating ? (
-              <span className="rounded bg-canvas/10 px-1 font-mono text-[10px]">{activeIncidentId}</span>
-            ) : null}
-          </button>
+          <Tooltip delay={400}>
+            <TooltipTrigger
+              type="button"
+              onClick={onInvestigate}
+              disabled={investigating}
+              className={cn(
+                "group relative inline-flex items-center gap-2 overflow-hidden rounded-md bg-ink px-3.5 py-1.5 text-[12.5px] font-semibold text-canvas shadow-[0_0_0_1px_rgb(255_255_255/0.1),0_8px_24px_-8px_rgb(82_168_255/0.6)] transition",
+                "hover:bg-white disabled:cursor-not-allowed disabled:opacity-60",
+              )}
+            >
+              {investigating ? <LoaderCircle className="size-4 animate-spin" /> : <Radar className="size-4" />}
+              {investigating ? "Commander investigating…" : "Investigate active incident"}
+              {activeIncidentId && !investigating ? (
+                <span className="rounded bg-canvas/10 px-1 font-mono text-[10px]">{activeIncidentId}</span>
+              ) : null}
+            </TooltipTrigger>
+            <TooltipContent side="bottom" sideOffset={6} className="ward-tooltip">
+              Triage all four services in Code Mode; rollbacks wait for your approval
+            </TooltipContent>
+          </Tooltip>
         </div>
       </div>
       {pending ? (

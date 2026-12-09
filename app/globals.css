@@ -1,8 +1,69 @@
+@import "@ui-sdk/core/layer.css";
 @import "tailwindcss";
+@import "tw-animate-css";
+@import "streamdown/styles.css";
+@source "../node_modules/streamdown/dist/*.js";
+@source "../node_modules/@streamdown/code/dist/*.js";
+@source "../node_modules/@streamdown/mermaid/dist/*.js";
+@source "../node_modules/@json-render/shadcn/dist";
+
+/* Ward is always dark (`<html class="dark">`): key `dark:` utilities, including the prebuilt
+   json-render shadcn components', off that class rather than the OS preference. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* shadcn semantic tokens, mapped onto ward's dark palette. Ward is dark-only,
+   so :root and .dark carry the same values. */
+:root,
+.dark {
+  --background: #050506;
+  --foreground: #ededef;
+  --card: #0a0a0c;
+  --card-foreground: #ededef;
+  --popover: #111114;
+  --popover-foreground: #ededef;
+  --primary: #ededef;
+  --primary-foreground: #050506;
+  --secondary: #111114;
+  --secondary-foreground: #ededef;
+  --muted: #111114;
+  --muted-foreground: #a1a1aa;
+  --accent: #1d1d22;
+  --accent-foreground: #ededef;
+  --destructive: #ff4d4f;
+  --destructive-foreground: #ededef;
+  --border: #1d1d22;
+  --input: #1d1d22;
+  --ring: #52a8ff;
+  --radius: 0.5rem;
+}
 
 @theme inline {
   --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
 }
 
 @theme {
@@ -105,5 +166,94 @@ body {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------------------------
+   ui-sdk parts. They ship unstyled; ward styles them here and with utilities. Layered under
+   `components` so a utility class on the part still wins.
+   --------------------------------------------------------------------------------------------- */
+@layer components {
+  /* The drawer sets these itself once it runs; this keeps server HTML from flashing in-flow. */
+  [data-slot="drawer-viewport"] {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    pointer-events: none;
+
+    &[data-side="right"] {
+      justify-content: flex-end;
+    }
+
+    & > * {
+      pointer-events: auto;
+    }
+  }
+
+  [data-slot="drawer-backdrop"] {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+
+    &[data-hidden] {
+      display: none;
+    }
+  }
+
+  .ward-tooltip {
+    z-index: 60;
+    max-width: 18rem;
+    margin: 0;
+    border: 1px solid var(--color-line-strong);
+    border-radius: 0.375rem;
+    background: var(--color-panel-2);
+    padding: 0.25rem 0.5rem;
+    color: var(--color-ink);
+    font-size: 11px;
+    line-height: 1.4;
+    box-shadow: 0 8px 24px -12px rgb(0 0 0 / 0.8);
+    transform-origin: var(--transform-origin);
+    transition:
+      opacity 120ms ease-out,
+      scale 120ms ease-out;
+
+    &:is([data-starting-style], [data-ending-style]) {
+      opacity: 0;
+      scale: 0.96;
+    }
+
+    &[data-instant] {
+      transition: none;
+    }
+  }
+
+  .ward-collapsible {
+    height: var(--collapsible-panel-height);
+    overflow: hidden;
+    transition: height 180ms ease-out;
+
+    &:is([data-starting-style], [data-ending-style]) {
+      height: 0;
+    }
+  }
+}
+
+/* Streamdown output in ward's ink tones. */
+.ward-markdown {
+  & :is(h1, h2, h3, h4, strong) {
+    color: var(--color-ink);
+  }
+
+  & a {
+    color: var(--color-info);
+  }
+
+  & :not(pre) > code {
+    border-radius: 0.25rem;
+    background: var(--color-panel-2);
+    padding: 0.05rem 0.3rem;
+    color: var(--color-ink);
+    font-size: 0.85em;
   }
 }

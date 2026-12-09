@@ -23,6 +23,8 @@
     "next-env.d.ts",
     "app/**/*.ts",
     "app/**/*.tsx",
+    "components/**/*.ts",
+    "components/**/*.tsx",
     "agent/**/*.ts",
     "lib/**/*.ts",
     "evals/**/*.ts",
