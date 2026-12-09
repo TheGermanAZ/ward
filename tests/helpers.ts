@@ -1,6 +1,8 @@
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Effect, type Scope } from "effect";
+import { localFsWardStorageLayer, type WardStorageService } from "../agent/lib/storage";
 import type { ClusterState, ServiceHealth, ServiceId } from "../lib/contracts";
 
 export const SERVICE_IDS: readonly ServiceId[] = ["checkout-api", "auth-edge", "billing-worker", "search-index"];
@@ -37,4 +39,19 @@ export function service(state: ClusterState, id: ServiceId): ServiceHealth {
 export async function filesUnder(dir: string): Promise<string[]> {
   const entries = await readdir(dir, { recursive: true, withFileTypes: true });
   return entries.filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name).slice(dir.length + 1));
+}
+
+/**
+ * A fresh data directory as a scoped Effect resource: created on acquire, removed (and the env
+ * restored) when the `it.effect` test's scope closes.
+ */
+export const tempDataDir: Effect.Effect<string, never, Scope.Scope> = Effect.acquireRelease(
+  Effect.promise(() => useTempDataDir()),
+  (temp) => Effect.promise(() => temp.cleanup()),
+).pipe(Effect.map((temp) => temp.dir));
+
+/** Provide `WardStorageService` backed by local files under `dir`. */
+export function inDir(dir: string) {
+  return <A, E>(program: Effect.Effect<A, E, WardStorageService>): Effect.Effect<A, E> =>
+    Effect.provide(program, localFsWardStorageLayer(dir));
 }

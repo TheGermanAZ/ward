@@ -7,22 +7,26 @@
  * asks for an SLO re-check. Under `eve dev` schedules live in process memory and fire only through
  * `invoke`; on Vercel they run on Vercel Schedules.
  */
+import { Schema } from "effect";
 import { byPrincipal, defineDynamicSchedules } from "eve/schedules";
-import { z } from "zod";
 
+import { ServiceIdSchema } from "../../lib/contracts";
 import telemetry from "../channels/telemetry";
-import { SERVICE_ID_TUPLE } from "../lib/cluster-constants";
+import { toEveSchema } from "../lib/effect-schema";
+
+/** One follow-up's payload. Unknown keys are rejected, like the Zod `.strict()` it replaces. */
+const FollowupPayloadSchema = Schema.Struct({
+  serviceId: ServiceIdSchema,
+  incidentId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
+  check: Schema.String.check(Schema.isMinLength(5), Schema.isMaxLength(1000)).annotate({
+    description: "What to verify, e.g. 'error rate stays under 1% after the rollback'.",
+  }),
+});
 
 export default defineDynamicSchedules({
   description:
     "Schedule a follow-up SLO re-check for a service after a mitigation, e.g. a delay of 30 minutes. Use one-time delays for incident follow-ups.",
-  inputSchema: z
-    .object({
-      serviceId: z.enum(SERVICE_ID_TUPLE),
-      incidentId: z.string().max(128).optional(),
-      check: z.string().min(5).max(1000).describe("What to verify, e.g. 'error rate stays under 1% after the rollback'."),
-    })
-    .strict(),
+  inputSchema: toEveSchema(FollowupPayloadSchema, { strict: true }),
   scope: byPrincipal,
   async auth() {
     // Follow-ups only read synthetic telemetry; every creator keeps access.

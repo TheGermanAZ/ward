@@ -9,16 +9,53 @@
  *
  * The verified, postmortem-writing rollback is `canary_rollback` (see `canary_rollback.ts`), gated the
  * same way. Both tools also refuse any service other than the diagnosed one.
+ *
+ * Schemas are Effect `Schema`s bridged with `toEveSchema`; the approval check decodes the raw tool
+ * input with `Schema.decodeUnknownEffect` and executions run Chaos Cluster Effect programs.
  */
+import { Effect, Option, Schema } from "effect";
 import { defineDynamic, defineTool } from "eve/tools";
 import { always } from "eve/tools/approval";
-import { z } from "zod";
 
-import type { ServiceId } from "../../lib/contracts";
-import { executeServiceRollback, getService, SERVICE_IDS, shiftCanaryWeight } from "../lib/chaos-cluster";
+import { ServiceIdSchema, type ServiceId } from "../../lib/contracts";
+import {
+  executeServiceRollbackEffect,
+  getServiceEffect,
+  runCluster,
+  shiftCanaryWeightEffect,
+} from "../lib/chaos-cluster";
+import { toEveSchema } from "../lib/effect-schema";
 import { warRoomState } from "../lib/war-room-state";
 
-const serviceId = z.enum(SERVICE_IDS as [ServiceId, ...ServiceId[]]);
+const Reason = Schema.String.check(Schema.isMinLength(5), Schema.isMaxLength(500));
+
+const ShiftCanaryInput = Schema.Struct({
+  serviceId: ServiceIdSchema,
+  weightPct: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+  reason: Reason,
+});
+
+const RollbackReleaseInput = Schema.Struct({
+  serviceId: ServiceIdSchema,
+  targetVersion: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  reason: Reason,
+});
+
+/**
+ * Raising a canary's weight needs a person; draining or holding it does not. Input that does not
+ * decode (or a cluster that cannot be read) falls back to asking.
+ */
+function canaryApproval(toolInput: unknown) {
+  return Effect.gen(function* () {
+    const input = yield* Schema.decodeUnknownEffect(ShiftCanaryInput)(toolInput);
+    const current = yield* getServiceEffect(input.serviceId);
+    return input.weightPct > current.canaryWeightPct ? ("user-approval" as const) : ("not-applicable" as const);
+  }).pipe(
+    Effect.option,
+    Effect.map(Option.getOrElse(() => "user-approval" as const)),
+    Effect.withSpan("ward.tool.shift_canary_traffic.approval"),
+  );
+}
 
 function assertDiagnosed(target: ServiceId) {
   const { remediationGate, activeIncident } = warRoomState.get();
@@ -39,30 +76,28 @@ export const shift_canary_traffic = defineTool({
     "Draining a bad canary to 0% stops customer impact in seconds without a rollback.",
     "Raising the weight above its current value needs a person's approval.",
   ].join(" "),
-  inputSchema: z.object({
-    serviceId,
-    weightPct: z.number().int().min(0).max(100),
-    reason: z.string().min(5).max(500),
-  }),
+  inputSchema: toEveSchema(ShiftCanaryInput),
   approval: async ({ toolInput }) => {
     if (!toolInput) return "user-approval";
-    const input = toolInput as { serviceId: ServiceId; weightPct: number };
-    const current = await getService(input.serviceId);
-    return input.weightPct > current.canaryWeightPct ? "user-approval" : "not-applicable";
+    return runCluster(canaryApproval(toolInput));
   },
-  outputSchema: z.object({
-    serviceId: z.string(),
-    incidentId: z.string(),
-    activeVersion: z.string(),
-    previousVersion: z.string(),
-    canaryWeightPct: z.number(),
-    status: z.string(),
-    errorRatePct: z.number(),
-    p99LatencyMs: z.number(),
-  }),
+  outputSchema: toEveSchema(
+    Schema.Struct({
+      serviceId: Schema.String,
+      incidentId: Schema.String,
+      activeVersion: Schema.String,
+      previousVersion: Schema.String,
+      canaryWeightPct: Schema.Finite,
+      status: Schema.String,
+      errorRatePct: Schema.Finite,
+      p99LatencyMs: Schema.Finite,
+    }),
+  ),
   async execute({ serviceId, weightPct }) {
     const incident = assertDiagnosed(serviceId);
-    const state = await shiftCanaryWeight(serviceId, weightPct);
+    const state = await runCluster(
+      shiftCanaryWeightEffect(serviceId, weightPct).pipe(Effect.withSpan("ward.tool.shift_canary_traffic")),
+    );
     const service = state.services.find((candidate) => candidate.id === serviceId)!;
     return {
       serviceId,
@@ -83,24 +118,24 @@ export const rollback_release = defineTool({
     "Always asks a person to approve. Prefer canary_rollback, which also verifies health and writes the",
     "postmortem; use this only when the user wants an immediate rollback without verification.",
   ].join(" "),
-  inputSchema: z.object({
-    serviceId,
-    targetVersion: z.string().max(64).optional(),
-    reason: z.string().min(5).max(500),
-  }),
+  inputSchema: toEveSchema(RollbackReleaseInput),
   approval: always(),
-  outputSchema: z.object({
-    serviceId: z.string(),
-    incidentId: z.string(),
-    rolledBackFrom: z.string(),
-    rolledBackTo: z.string(),
-    status: z.string(),
-    errorRatePct: z.number(),
-    p99LatencyMs: z.number(),
-  }),
+  outputSchema: toEveSchema(
+    Schema.Struct({
+      serviceId: Schema.String,
+      incidentId: Schema.String,
+      rolledBackFrom: Schema.String,
+      rolledBackTo: Schema.String,
+      status: Schema.String,
+      errorRatePct: Schema.Finite,
+      p99LatencyMs: Schema.Finite,
+    }),
+  ),
   async execute({ serviceId, targetVersion }) {
     const incident = assertDiagnosed(serviceId);
-    const { state, rolledBackFrom, rolledBackTo } = await executeServiceRollback(serviceId, targetVersion);
+    const { state, rolledBackFrom, rolledBackTo } = await runCluster(
+      executeServiceRollbackEffect(serviceId, targetVersion).pipe(Effect.withSpan("ward.tool.rollback_release")),
+    );
     const service = state.services.find((candidate) => candidate.id === serviceId)!;
     return {
       serviceId,

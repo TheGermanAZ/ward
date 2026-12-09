@@ -1,25 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "@effect/vitest";
+import { Effect } from "effect";
 import {
-  applyChaosAction,
-  executeServiceRollback,
+  applyChaosActionEffect,
+  executeServiceRollbackEffect,
   listIncidents,
+  listIncidentsEffect,
   listPostmortems,
+  listPostmortemsEffect,
   recordIncident,
+  recordIncidentEffect,
   savePostmortem,
+  savePostmortemEffect,
 } from "../agent/lib/chaos-cluster";
 import type { IncidentRecord, PostmortemRecord } from "../lib/contracts";
-import { useTempDataDir } from "./helpers";
-
-let dir: string;
-let cleanup: () => Promise<void>;
-
-beforeEach(async () => {
-  ({ dir, cleanup } = await useTempDataDir());
-});
-
-afterEach(async () => {
-  await cleanup();
-});
+import { inDir, tempDataDir } from "./helpers";
 
 function incident(overrides: Partial<IncidentRecord> = {}): IncidentRecord {
   return {
@@ -54,70 +48,85 @@ function postmortem(overrides: Partial<PostmortemRecord> = {}): PostmortemRecord
 }
 
 describe("incidents", () => {
-  it("records an incident and lists it back", async () => {
-    const saved = await recordIncident(incident(), dir);
-    expect(saved.incidentId).toBe("inc-test-0001");
+  it.effect("records an incident and lists it back", () =>
+    Effect.gen(function* () {
+      const dir = yield* tempDataDir;
+      const saved = yield* Effect.promise(() => recordIncident(incident(), dir));
+      expect(saved.incidentId).toBe("inc-test-0001");
 
-    const all = await listIncidents(dir);
-    expect(all.find((i) => i.incidentId === "inc-test-0001")).toMatchObject(incident());
-  });
+      const all = yield* Effect.promise(() => listIncidents(dir));
+      expect(all.find((i) => i.incidentId === "inc-test-0001")).toMatchObject(incident());
+    }),
+  );
 
-  it("only seeds incidents that are flagged as samples", async () => {
-    const seeded = await listIncidents(dir);
-    for (const i of seeded) {
-      expect(i.isSample).toBe(true);
-      expect(i.status).toBe("resolved");
-    }
-  });
+  it.effect("only seeds incidents that are flagged as samples", () =>
+    Effect.gen(function* () {
+      const seeded = yield* inDir(yield* tempDataDir)(listIncidentsEffect);
+      expect(seeded.length).toBeGreaterThan(0);
+      for (const i of seeded) {
+        expect(i.isSample).toBe(true);
+        expect(i.status).toBe("resolved");
+      }
+    }),
+  );
 
-  it("updates an incident in place when the same id is recorded again", async () => {
-    await recordIncident(incident(), dir);
-    await recordIncident(incident({ status: "resolved", resolvedAt: "2026-12-08T18:06:00.000Z" }), dir);
+  it.effect("updates an incident in place when the same id is recorded again", () =>
+    Effect.gen(function* () {
+      const run = inDir(yield* tempDataDir);
+      yield* run(recordIncidentEffect(incident()));
+      yield* run(recordIncidentEffect(incident({ status: "resolved", resolvedAt: "2026-12-08T18:06:00.000Z" })));
 
-    const matches = (await listIncidents(dir)).filter((i) => i.incidentId === "inc-test-0001");
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.status).toBe("resolved");
-  });
+      const matches = (yield* run(listIncidentsEffect)).filter((i) => i.incidentId === "inc-test-0001");
+      expect(matches).toHaveLength(1);
+      expect(matches[0]?.status).toBe("resolved");
+    }),
+  );
 });
 
 describe("postmortems", () => {
-  it("persists a postmortem and lists it back unchanged", async () => {
-    const pm = postmortem();
-    await savePostmortem(pm, dir);
+  it.effect("persists a postmortem and lists it back unchanged", () =>
+    Effect.gen(function* () {
+      const dir = yield* tempDataDir;
+      const pm = postmortem();
+      yield* Effect.promise(() => savePostmortem(pm, dir));
 
-    const all = await listPostmortems(dir);
-    expect(all.find((p) => p.postmortemId === pm.postmortemId)).toEqual(pm);
-  });
+      const all = yield* Effect.promise(() => listPostmortems(dir));
+      expect(all.find((p) => p.postmortemId === pm.postmortemId)).toEqual(pm);
+    }),
+  );
 
-  it("keeps postmortems in their own data directory", async () => {
-    await savePostmortem(postmortem(), dir);
-    const other = await useTempDataDir();
-    try {
-      const elsewhere = await listPostmortems(other.dir);
+  it.effect("keeps postmortems in their own data directory", () =>
+    Effect.gen(function* () {
+      const dir = yield* tempDataDir;
+      const other = yield* tempDataDir;
+      yield* inDir(dir)(savePostmortemEffect(postmortem()));
+      const elsewhere = yield* inDir(other)(listPostmortemsEffect);
       expect(elsewhere.some((p) => p.postmortemId === "pm-test-0001")).toBe(false);
-    } finally {
-      await other.cleanup();
-    }
-  });
+    }),
+  );
 
-  it("captures a full bad-deploy -> rollback -> postmortem cycle", async () => {
-    await applyChaosAction({ action: "deploy_bad_checkout" }, dir);
-    await recordIncident(incident(), dir);
-    const { rolledBackFrom, rolledBackTo } = await executeServiceRollback("checkout-api", undefined, dir);
+  it.effect("captures a full bad-deploy -> rollback -> postmortem cycle", () =>
+    Effect.gen(function* () {
+      const run = inDir(yield* tempDataDir);
+      yield* run(applyChaosActionEffect({ action: "deploy_bad_checkout" }));
+      yield* run(recordIncidentEffect(incident()));
+      const { rolledBackFrom, rolledBackTo } = yield* run(executeServiceRollbackEffect("checkout-api"));
 
-    await savePostmortem(
-      postmortem({
-        postmortemId: "pm-cycle",
-        rolledBackFrom,
-        rolledBackTo,
-        markdown: `# checkout-api\n\nRolled back ${rolledBackFrom} -> ${rolledBackTo}.`,
-      }),
-      dir,
-    );
+      yield* run(
+        savePostmortemEffect(
+          postmortem({
+            postmortemId: "pm-cycle",
+            rolledBackFrom,
+            rolledBackTo,
+            markdown: `# checkout-api\n\nRolled back ${rolledBackFrom} -> ${rolledBackTo}.`,
+          }),
+        ),
+      );
 
-    const saved = (await listPostmortems(dir)).find((p) => p.postmortemId === "pm-cycle");
-    expect(saved?.rolledBackFrom).toBe("v2.14.3");
-    expect(saved?.rolledBackTo).toBe(rolledBackTo);
-    expect(saved?.markdown).toContain(rolledBackTo);
-  });
+      const saved = (yield* run(listPostmortemsEffect)).find((p) => p.postmortemId === "pm-cycle");
+      expect(saved?.rolledBackFrom).toBe("v2.14.3");
+      expect(saved?.rolledBackTo).toBe(rolledBackTo);
+      expect(saved?.markdown).toContain(rolledBackTo);
+    }),
+  );
 });

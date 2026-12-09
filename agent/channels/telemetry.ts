@@ -13,36 +13,55 @@
  * from the dashboard deployment, or `localDev()` on `eve dev`. Read routes serve synthetic data and
  * stay open so the dashboard can poll them.
  */
+import { Effect, Option, Result, Schema } from "effect";
 import { defineChannel, GET, POST, type RouteHandlerArgs } from "eve/channels";
 import { localDev, routeAuth, vercelOidc } from "eve/channels/auth";
-import { z } from "zod";
 
-import { WARD_ROUTES, type ChaosAction, type ServiceId, type SubscriptionSummary } from "../../lib/contracts";
+import {
+  ChaosActionSchema,
+  ServiceIdSchema,
+  TelemetryEventSchema,
+  WARD_ROUTES,
+  type ChaosAction,
+  type ServiceId,
+  type SubscriptionEventName,
+} from "../../lib/contracts";
 import { demoTokenAuth, TELEMETRY_SERVICE_AUTH } from "../lib/auth";
 import {
   applyChaosAction,
   getClusterState,
+  getClusterStateEffect,
+  isServiceId,
   listIncidents,
+  listIncidentsEffect,
   listPostmortems,
   markSubscriptionTriggered,
-  recordIncident,
+  recordIncidentEffect,
   recordSubscription,
+  runCluster,
   SERVICE_IDS,
   setRemediationGate,
+  setRemediationGateEffect,
   shiftCanaryWeight,
   TELEMETRY_SIGNATURE_HEADER,
-  verifyTelemetrySignature,
+  telemetrySecretConfig,
+  verifyTelemetrySignatureEffect,
 } from "../lib/chaos-cluster";
+import { toEveSchema } from "../lib/effect-schema";
 import { storageBackend } from "../lib/storage";
 
-type EventName = SubscriptionSummary["eventName"];
+type EventName = SubscriptionEventName;
 
-const serviceIdSchema = z.enum(SERVICE_IDS as [ServiceId, ...ServiceId[]]);
-const scopeSchema = z.strictObject({
-  serviceId: serviceIdSchema.describe(
-    "The service to watch, lowercase with dashes: checkout-api, auth-edge, billing-worker or search-index.",
-  ),
-});
+/** Subscription scope: exactly one service. Unknown keys are rejected. */
+const scopeSchema = toEveSchema(
+  Schema.Struct({
+    serviceId: ServiceIdSchema.annotate({
+      description:
+        "The service to watch, lowercase with dashes: checkout-api, auth-edge, billing-worker or search-index.",
+    }),
+  }),
+  { strict: true },
+);
 
 const CATALOG = [
   {
@@ -63,42 +82,8 @@ const CATALOG = [
   },
 ];
 
-const chaosSchema = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("deploy_bad_checkout") }),
-  z.strictObject({ action: z.literal("inject_billing_5xx") }),
-  z.strictObject({ action: z.literal("emit_canary_healthy"), serviceId: serviceIdSchema.optional() }),
-  z.strictObject({ action: z.literal("reset_cluster") }),
-]);
-
-const eventId = z.string().min(1).max(200);
-
-const ingestSchema = z.discriminatedUnion("type", [
-  z.strictObject({
-    type: z.literal("alert.fired"),
-    id: eventId,
-    serviceId: serviceIdSchema,
-    severity: z.enum(["sev1", "sev2"]).default("sev1"),
-    summary: z.string().min(1).max(2000),
-    /** Optional chaos to apply before the alert, so one dashboard click breaks and pages. */
-    chaos: chaosSchema.optional(),
-    /** Wake (or start) the service's war-room session. Defaults to true. */
-    wake: z.boolean().default(true),
-  }),
-  z.strictObject({
-    type: z.literal("deploy.canary_update"),
-    id: eventId,
-    serviceId: serviceIdSchema,
-    version: z.string().max(64).optional(),
-    canaryWeightPct: z.number().min(0).max(100).optional(),
-    healthy: z.boolean().optional(),
-  }),
-  z.strictObject({
-    type: z.literal("slo.recovered"),
-    id: eventId,
-    serviceId: serviceIdSchema,
-    summary: z.string().max(2000).optional(),
-  }),
-]);
+/** Webhook bodies are strict: an unknown key is a 400, not silently dropped. */
+const STRICT = { onExcessProperty: "error" } as const;
 
 type Emit = RouteHandlerArgs["experimental"]["subscriptions"]["emit"];
 
@@ -111,13 +96,30 @@ function json(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
 }
 
-/** HMAC when a signature is sent, otherwise route auth (demo token, Vercel OIDC, local dev). */
+/**
+ * HMAC when a signature is sent, otherwise route auth (demo token, Vercel OIDC, local dev). The
+ * secret is read as a `Redacted` config value and checked by `verifyTelemetrySignatureEffect`.
+ */
 async function authorizeWrite(request: Request, rawBody: string): Promise<Response | null> {
   const signature = request.headers.get(TELEMETRY_SIGNATURE_HEADER);
   if (signature !== null) {
-    const secret = process.env.WARD_TELEMETRY_SECRET;
-    if (secret && verifyTelemetrySignature(rawBody, signature, secret)) return null;
-    return json({ ok: false, code: "invalid_signature", error: "Telemetry signature did not verify." }, 401);
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const secret = Option.getOrUndefined(yield* telemetrySecretConfig);
+        yield* verifyTelemetrySignatureEffect(rawBody, signature, secret);
+        return null;
+      }).pipe(
+        Effect.catchTag("WebhookSignatureError", (error) =>
+          Effect.logWarning("[telemetry] rejected webhook signature", error.reason).pipe(
+            Effect.as(json({ ok: false, code: "invalid_signature", error: "Telemetry signature did not verify." }, 401)),
+          ),
+        ),
+        Effect.catchTag("ConfigError", () =>
+          Effect.succeed(json({ ok: false, code: "invalid_signature", error: "Telemetry signature did not verify." }, 401)),
+        ),
+        Effect.withSpan("ward.telemetry.authorize"),
+      ),
+    );
   }
   const result = await routeAuth(request, [demoTokenAuth(), vercelOidc(), localDev()]);
   return result instanceof Response ? result : null;
@@ -137,6 +139,13 @@ function parseJson(raw: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/** Decode a raw JSON body with `schema`; the failure carries Effect's formatted issue. */
+function decodeBody<S extends Schema.Codec<any, any, never, never>>(schema: S, raw: string) {
+  return Effect.runPromise(
+    Schema.decodeUnknownEffect(schema)(parseJson(raw), STRICT).pipe(Effect.result, Effect.withSpan("ward.telemetry.decode")),
+  );
 }
 
 /** Emit to subscribers; a local host without subscription support reports `unsupported`. */
@@ -192,19 +201,24 @@ async function eventsForChaos(emit: Emit, action: ChaosAction, stamp: string) {
 }
 
 /** Mark open incidents for a recovered service resolved and lock the dashboard gate. */
-async function resolveIncidentsFor(serviceId: ServiceId): Promise<string[]> {
-  const now = new Date().toISOString();
-  const open = (await listIncidents()).filter(
-    (incident) => incident.serviceId === serviceId && incident.status !== "resolved" && !incident.isSample,
+function resolveIncidentsFor(serviceId: ServiceId): Promise<string[]> {
+  return runCluster(
+    Effect.gen(function* () {
+      const now = new Date(yield* Effect.clockWith((clock) => clock.currentTimeMillis)).toISOString();
+      const open = (yield* listIncidentsEffect).filter(
+        (incident) => incident.serviceId === serviceId && incident.status !== "resolved" && !incident.isSample,
+      );
+      yield* Effect.forEach(open, (incident) => recordIncidentEffect({ ...incident, status: "resolved", resolvedAt: now }), {
+        discard: true,
+      });
+      const state = yield* getClusterStateEffect;
+      if (state.activeIncidentId && open.some((incident) => incident.incidentId === state.activeIncidentId)) {
+        yield* setRemediationGateEffect("locked", undefined);
+      }
+      yield* Effect.logInfo("[telemetry] resolved incidents", serviceId, open.length);
+      return open.map((incident) => incident.incidentId);
+    }).pipe(Effect.withSpan("ward.telemetry.resolveIncidents", { attributes: { "ward.service": serviceId } })),
   );
-  for (const incident of open) {
-    await recordIncident({ ...incident, status: "resolved", resolvedAt: now });
-  }
-  const state = await getClusterState();
-  if (state.activeIncidentId && open.some((incident) => incident.incidentId === state.activeIncidentId)) {
-    await setRemediationGate("locked", undefined);
-  }
-  return open.map((incident) => incident.incidentId);
 }
 
 export default defineChannel<undefined, void, { address: string }>({
@@ -214,14 +228,14 @@ export default defineChannel<undefined, void, { address: string }>({
       async onSubscribe({ auth, subscription }) {
         if (auth === null) throw new Error("Sign in to subscribe to Chaos Cluster telemetry.");
         const serviceId = subscription.input.serviceId;
-        if (typeof serviceId !== "string" || !(SERVICE_IDS as readonly string[]).includes(serviceId)) {
+        if (!isServiceId(serviceId)) {
           throw new Error(`Unknown service ${String(serviceId)}. Use one of: ${SERVICE_IDS.join(", ")}.`);
         }
         // Mirror the subscription on the dashboard. Best effort: storage trouble must not block it.
         try {
           await recordSubscription({
             eventName: subscription.event as EventName,
-            serviceId: serviceId as ServiceId,
+            serviceId,
             subscribedAt: new Date().toISOString(),
             active: true,
           });
@@ -262,11 +276,11 @@ export default defineChannel<undefined, void, { address: string }>({
     POST(WARD_ROUTES.chaos, async (request, { experimental }) => {
       const read = await readWrite(request);
       if (read instanceof Response) return read;
-      const parsed = chaosSchema.safeParse(parseJson(read.raw));
-      if (!parsed.success) {
-        return json({ ok: false, code: "invalid_chaos_action", error: parsed.error.message }, 400);
+      const parsed = await decodeBody(ChaosActionSchema, read.raw);
+      if (Result.isFailure(parsed)) {
+        return json({ ok: false, code: "invalid_chaos_action", error: parsed.failure.message }, 400);
       }
-      const action = parsed.data as ChaosAction;
+      const action: ChaosAction = parsed.success;
       const state = await applyChaosAction(action);
       await eventsForChaos(experimental.subscriptions.emit, action, state.updatedAt);
       if (action.action === "emit_canary_healthy") await resolveIncidentsFor(action.serviceId ?? "checkout-api");
@@ -277,16 +291,16 @@ export default defineChannel<undefined, void, { address: string }>({
     POST(WARD_ROUTES.ingest, async (request, { experimental, from }) => {
       const read = await readWrite(request);
       if (read instanceof Response) return read;
-      const parsed = ingestSchema.safeParse(parseJson(read.raw));
-      if (!parsed.success) {
-        return json({ ok: false, code: "invalid_event", error: parsed.error.message }, 400);
+      const parsed = await decodeBody(TelemetryEventSchema, read.raw);
+      if (Result.isFailure(parsed)) {
+        return json({ ok: false, code: "invalid_event", error: parsed.failure.message }, 400);
       }
-      const event = parsed.data;
+      const event = parsed.success;
       const emit = experimental.subscriptions.emit;
 
       switch (event.type) {
         case "alert.fired": {
-          if (event.chaos) await applyChaosAction(event.chaos as ChaosAction);
+          if (event.chaos) await applyChaosAction(event.chaos);
           const emitted = await emitEvent(emit, "alert.fired", event.serviceId, event.id, {
             severity: event.severity,
             summary: event.summary,

@@ -1,14 +1,31 @@
 "use client";
 
+import { Effect, Option, Schema } from "effect";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ClusterStateSchema,
+  IncidentsResponseSchema,
+  PostmortemsResponseSchema,
   WARD_ROUTES,
   type ChaosAction,
+  type ChaosName as ContractChaosName,
   type ClusterState,
-  type IncidentsResponse,
-  type PostmortemsResponse,
 } from "@/lib/contracts";
 import { getJson } from "./util";
+
+type Decodable = Schema.Codec<any, any, never, never>;
+
+/**
+ * Decode a telemetry payload with the same Effect `Schema` the server encodes it with, so a
+ * shape drift shows up as a readable feed error instead of a broken render.
+ */
+function decodePayload<S extends Decodable>(schema: S, url: string, value: unknown): Promise<S["Type"]> {
+  return Effect.runPromise(
+    Schema.decodeUnknownEffect(schema)(value).pipe(
+      Effect.mapError((error) => new Error(`Unexpected response from ${url}: ${error.message}`)),
+    ),
+  );
+}
 
 const CLUSTER_POLL_MS = 2_500;
 const RECORDS_POLL_MS = 8_000;
@@ -23,10 +40,12 @@ export interface Feed<T> {
 const EMPTY_FEED = { data: undefined, error: undefined, loading: true, lastFetchedAt: undefined } as const;
 
 /**
- * Poll one telemetry route while the tab is visible. A refresh in flight is aborted by the
- * next one, so a slow response can never overwrite a newer snapshot.
+ * Poll one telemetry route while the tab is visible and decode each response with `schema`. A
+ * refresh in flight is aborted by the next one, so a slow response can never overwrite a newer
+ * snapshot.
  */
-function usePolledFeed<T>(url: string, intervalMs: number) {
+function usePolledFeed<S extends Decodable>(url: string, schema: S, intervalMs: number) {
+  type T = S["Type"];
   const [feed, setFeed] = useState<Feed<T>>(EMPTY_FEED);
   const inflight = useRef<AbortController | null>(null);
 
@@ -35,7 +54,7 @@ function usePolledFeed<T>(url: string, intervalMs: number) {
     const controller = new AbortController();
     inflight.current = controller;
     try {
-      const data = await getJson<T>(url, controller.signal);
+      const data = await decodePayload(schema, url, await getJson<unknown>(url, controller.signal));
       if (controller.signal.aborted) return;
       setFeed({ data, error: undefined, loading: false, lastFetchedAt: Date.now() });
     } catch (error) {
@@ -46,7 +65,7 @@ function usePolledFeed<T>(url: string, intervalMs: number) {
         error: error instanceof Error ? error.message : String(error),
       }));
     }
-  }, [url]);
+  }, [url, schema]);
 
   const replace = useCallback((data: T) => {
     inflight.current?.abort();
@@ -72,12 +91,12 @@ function usePolledFeed<T>(url: string, intervalMs: number) {
   return { ...feed, refresh, replace };
 }
 
-export type ChaosName = ChaosAction["action"];
+export type ChaosName = ContractChaosName;
 
 export function useTelemetry() {
-  const cluster = usePolledFeed<ClusterState>(WARD_ROUTES.cluster, CLUSTER_POLL_MS);
-  const incidents = usePolledFeed<IncidentsResponse>(WARD_ROUTES.incidents, RECORDS_POLL_MS);
-  const postmortems = usePolledFeed<PostmortemsResponse>(WARD_ROUTES.postmortems, RECORDS_POLL_MS);
+  const cluster = usePolledFeed(WARD_ROUTES.cluster, ClusterStateSchema, CLUSTER_POLL_MS);
+  const incidents = usePolledFeed(WARD_ROUTES.incidents, IncidentsResponseSchema, RECORDS_POLL_MS);
+  const postmortems = usePolledFeed(WARD_ROUTES.postmortems, PostmortemsResponseSchema, RECORDS_POLL_MS);
 
   const [pendingChaos, setPendingChaos] = useState<ChaosName | undefined>();
   const [chaosResult, setChaosResult] = useState<
@@ -133,12 +152,16 @@ export function useTelemetry() {
   return { cluster, incidents, postmortems, runChaos, pendingChaos, chaosResult, refreshAll };
 }
 
+const decodeClusterOption = Schema.decodeUnknownOption(ClusterStateSchema);
+const decodeWrappedClusterOption = Schema.decodeUnknownOption(Schema.Struct({ cluster: Schema.Unknown }));
+
+/** The cluster snapshot in a chaos response: the body itself, or a `{ cluster }` wrapper around it. */
 function extractCluster(value: unknown): ClusterState | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const record = value as Record<string, unknown>;
-  if (Array.isArray(record.services) && typeof record.updatedAt === "string") return record as unknown as ClusterState;
-  if (record.cluster) return extractCluster(record.cluster);
-  return undefined;
+  return Option.getOrUndefined(
+    Option.orElse(decodeClusterOption(value), () =>
+      Option.flatMap(decodeWrappedClusterOption(value), (wrapped) => decodeClusterOption(wrapped.cluster)),
+    ),
+  );
 }
 
 function chaosSuccessCopy(action: ChaosName): string {

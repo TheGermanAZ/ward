@@ -15,12 +15,17 @@
  *
  * Offered only while a sev1 incident is diagnosed: `defineDynamic` returns the top-level workflow
  * tool constant, as eve requires, or `null`.
+ *
+ * The `"use workflow"` body stays deterministic: it only calls the `"use step"` helpers, `ctx.ask`,
+ * `ctx.agent` and `sleep`. The Effect programs run inside the steps; this module only builds its
+ * Effect `Schema`s at load time and hands eve their Standard Schema form.
  */
+import { Schema } from "effect";
 import { defineDynamic, defineWorkflowTool } from "eve/tools";
 import { sleep } from "eve/workflow";
-import { z } from "zod";
 
-import { SERVICE_ID_TUPLE } from "../lib/cluster-constants";
+import { ServiceIdSchema } from "../../lib/contracts";
+import { toEveSchema } from "../lib/effect-schema";
 import {
   drainCanary,
   performRollback,
@@ -30,23 +35,36 @@ import {
 } from "../lib/rollback-steps";
 import { warRoomState } from "../lib/war-room-state";
 
+const CanaryRollbackInput = Schema.Struct({
+  incidentId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)).annotate({
+    description: "The incidentId confirm_incident returned.",
+  }),
+  serviceId: ServiceIdSchema,
+  targetVersion: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(64)).annotate({ description: "Defaults to the service's previous version." }),
+  ),
+  rootCause: Schema.String.check(Schema.isMinLength(10), Schema.isMaxLength(2000)).annotate({
+    description: "The root cause, citing the evidence (logs, diff lines).",
+  }),
+  mitigationSoFar: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(500)))
+      .check(Schema.isMaxLength(10))
+      .annotate({ description: "Mitigation already done, such as draining the canary to 0%." }),
+  ),
+});
+
+/** The structured reply requested from the `postmortem-writer` subagent. */
+const PostmortemNarrative = toEveSchema(
+  Schema.Struct({ narrative: Schema.String.check(Schema.isMaxLength(4000)) }),
+);
+
 const canary_rollback = defineWorkflowTool({
   description: [
     "Roll back the diagnosed service after a person approves, verify its SLOs over several health checks,",
     "and write a structured postmortem. Preferred remediation for a sev1 caused by a bad deploy.",
     "The call waits for the person's answer; tell them an approval prompt is open.",
   ].join(" "),
-  inputSchema: z.object({
-    incidentId: z.string().min(1).max(128).describe("The incidentId confirm_incident returned."),
-    serviceId: z.enum(SERVICE_ID_TUPLE),
-    targetVersion: z.string().max(64).optional().describe("Defaults to the service's previous version."),
-    rootCause: z.string().min(10).max(2000).describe("The root cause, citing the evidence (logs, diff lines)."),
-    mitigationSoFar: z
-      .array(z.string().max(500))
-      .max(10)
-      .optional()
-      .describe("Mitigation already done, such as draining the canary to 0%."),
-  }),
+  inputSchema: toEveSchema(CanaryRollbackInput),
   async execute(input, ctx) {
     "use workflow";
     const mitigationSoFar = input.mitigationSoFar ?? [];
@@ -117,7 +135,7 @@ const canary_rollback = defineWorkflowTool({
           health,
           mitigationSoFar,
         }),
-        { outputSchema: z.object({ narrative: z.string().max(4000) }), signal: ctx.abortSignal },
+        { outputSchema: PostmortemNarrative, signal: ctx.abortSignal },
       );
       const result = await response.result();
       narrative = result.data?.narrative ?? result.reply;

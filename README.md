@@ -109,6 +109,36 @@ flowchart LR
 | **Next.js on Vercel** | `app/`, `next.config.ts` (`withEve`) | The war-room dashboard and the agent's `/eve/v1/*` routes deploy as one project. |
 | **Observability** | `agent/instrumentation/slo.ts` | Instrumentation spans for every tool call and incident transition. |
 
+## Effect v4 inside ward
+
+ward's runtime code is written with [Effect](https://effect.website) v4 (`effect@4.2.1`). Zod is gone:
+every schema, from tool inputs to webhook bodies to the dashboard's fetch decoding, is an Effect `Schema`.
+
+| Effect piece | Where | What it does |
+| --- | --- | --- |
+| **`Schema`** | `lib/contracts.ts` | One browser-safe module (only `effect` + plain TypeScript, no `node:*`) defines cluster state, services, deploys, logs, incidents, postmortems, chaos actions, subscriptions and the telemetry webhook DTOs. Types are inferred from the schemas (`typeof ClusterStateSchema.Type`), so the Next.js client, the channel and the engine share one definition. Numbers use `Schema.Finite` / `Schema.Int`; optional fields use `Schema.optionalKey`; ingest defaults use `Schema.withDecodingDefaultKey(Effect.succeed(...))`. |
+| **`toEveSchema`** | `agent/lib/effect-schema.ts` | `Schema.toStandardJSONSchemaV1(Schema.toStandardSchemaV1(schema))`: the Standard Schema + JSON Schema contract eve takes in `defineTool`, `defineWorkflowTool`, `defineDynamicSchedules`, subscription catalogs and `ctx.agent().send({ outputSchema })`. `{ strict: true }` rejects unknown keys (Zod's `strictObject`). `NoInput` is a zero-argument tool input. |
+| **`Context.Service` + `Layer`** | `agent/lib/storage.ts` | `WardStorageService` with `VercelBlobWardStorageLive` (`@vercel/blob` `put`/`get`/`head`/`list`/`del`), `LocalFsWardStorageLive` (temp file + rename), and `WardStorageLive`, which picks one from the environment. Tests swap in an in-memory layer. |
+| **`ManagedRuntime`** | `agent/lib/storage.ts` (`wardRuntime`) | One cached runtime per backend and data directory. The Promise facades (`getJSON`, `putJSON`, `getClusterState`, `executeServiceRollback`, ...) run Effect programs on it, so `"use step"` helpers, channels, schedules and evals keep calling plain async functions. |
+| **`Semaphore`** | `agent/lib/storage.ts` | A per-key semaphore serializes local writes to one document; `withLock` serializes each cluster read-modify-write. |
+| **`Config` + `Redacted`** | `storage.ts`, `chaos-cluster.ts` | `Config.Redacted("BLOB_READ_WRITE_TOKEN")` and `Config.Redacted("WARD_TELEMETRY_SECRET")` keep secrets out of logs and `toString`. |
+| **`Schedule`** | `agent/lib/storage.ts` | Blob calls retry transient failures with `Schedule.exponential("100 millis")` capped at two retries (`Schedule.upTo({ times: 2 })`). A not-found result is not retried. |
+| **`Data.TaggedError`** | `agent/lib/errors.ts` | `InvalidStorageKeyError`, `BlobStorageError`, `LocalStorageError`, `ClusterDecodeError`, `ServiceNotFoundError`, `IncidentNotFoundError`, `IncidentServiceMismatchError`, `WebhookSignatureError` and a few more. Programs recover from them with `Effect.catchTag`; an unreadable cluster document is caught and reseeded. |
+| **`Match`** | `agent/lib/chaos-cluster.ts` (`chaosTransition`) | Chaos actions dispatch through `Match.value(action)` with `Match.exhaustive`, so a new action without a transition is a type error. |
+| **`Clock`, spans, logs** | everywhere | Timestamps come from `Clock` (tests pin them with `TestClock`). Programs run in `ward.blob.*`, `ward.local.*`, `ward.cluster.*`, `ward.rollback.*`, `ward.tool.*`, `ward.telemetry.*` and `ward.sloWatch` spans, and log with `Effect.logInfo`. |
+| **`@effect/vitest`** | `tests/` | Every test is `it.effect` (or `it.live`) with scoped temp directories (`Effect.acquireRelease`), shared layers (`layer(...)`) and `Effect.flip` for typed failures. |
+
+### Where Effect runs, and where it doesn't
+
+The `canary_rollback` workflow driver (`"use workflow"`) replays deterministically and may not import
+`node:*` builtins, so it never runs an Effect. It only calls the `"use step"` helpers in
+`agent/lib/rollback-steps.ts`, `ctx.ask`, `ctx.agent` and `sleep`, and `defineDynamic` still returns the
+top-level tool constant or `null`. Each step dynamically imports `agent/lib/rollback-program.ts` and runs
+its Effect program there; typed failures a retry cannot fix (`IncidentNotFoundError`,
+`IncidentServiceMismatchError`, `RollbackNoopError`, ...) become eve's `FatalError`, and storage failures
+stay retryable. Regular tools, the telemetry channel, the hook and both schedules run Effect programs
+directly.
+
 ## Local quickstart
 
 Requires Node 26 and pnpm.
@@ -162,22 +192,32 @@ Other chaos actions: `{"action":"inject_billing_5xx"}`, `{"action":"emit_canary_
 | `/eve/v1/telemetry/incidents` | GET | open | `IncidentsResponse` |
 | `/eve/v1/telemetry/postmortems` | GET | open | `PostmortemsResponse` |
 
-The shared types live in `lib/contracts.ts`. The signature covers the exact raw bytes, so sign the
+The shared schemas and types live in `lib/contracts.ts`. The signature covers the exact raw bytes, so sign the
 body you send, not a re-serialized copy.
 
 ## Tests and evals
 
 ```bash
-pnpm test               # Vitest: chaos engine, rollback, canary weights, postmortems, HMAC
+pnpm typecheck          # tsc --noEmit
+pnpm test               # vitest run (@effect/vitest): chaos engine, storage layers, rollback, HMAC
+pnpm build              # next build (dashboard + agent routes)
+pnpm build:eve          # eve build (agent + workflow bundles)
+pnpm exec eve info      # compile check: diagnostics, tools, subagents, schedules
 pnpm exec eve eval      # deterministic end-to-end evals; no model key, no network
-pnpm typecheck
 ```
 
-**Unit tests** (`tests/`) run each case in its own temp `WARD_DATA_DIR`, so they never touch
-`.data/ward` or Blob. They cover all four chaos transitions, default and explicit rollback targets,
-canary weight bounds, incident and postmortem persistence, and webhook signatures (valid, wrong
-secret, tampered body, re-serialized JSON, missing, malformed). `tests/mock-model.test.ts` covers
-the eval fixture model itself.
+With Podman instead of Docker, prefix the `eve` commands with `EVE_DOCKER_PATH=/nonexistent/docker`.
+
+**Unit tests** (`tests/`) are `@effect/vitest` suites. Each case gets its own temp `WARD_DATA_DIR` as
+a scoped resource, so it never touches `.data/ward` or Blob. They cover all four chaos transitions,
+default and explicit rollback targets, canary weight bounds, incident and postmortem persistence,
+and webhook signatures (valid, wrong secret, tampered body, re-serialized JSON, missing, malformed,
+and each `WebhookSignatureError` reason with a `Redacted` secret). `tests/effect-services.test.ts`
+covers the Effect layer: an in-memory `WardStorageService` layer, `catchTag` recovery,
+`ClusterDecodeError` reseeding, `Match` dispatch, Schema validation and the `toEveSchema` bridge,
+concurrent writes under the `Semaphore`, the `ManagedRuntime` cache, the Blob retry `Schedule`,
+`TestClock` timestamps, and the rollback programs with their `FatalError` mapping.
+`tests/mock-model.test.ts` covers the eval fixture model itself.
 
 **Evals** (`evals/`) drive the real agent over eve's HTTP API with a deterministic model:
 
@@ -255,15 +295,20 @@ agent/
                             get_deploy_diff, confirm_incident
   tools/remediation.ts      defineDynamic severity gate: rollback_release, shift_canary_traffic
   tools/canary_rollback.ts  defineWorkflowTool: ctx.ask → step → sleep → verify → postmortem
-  hooks/warroom.ts          call.settled → warRoomState
-  schedules/slo_watch.ts    Vercel Schedule SLO sweep
+  hooks/warroom.ts          call.settled → warRoomState (settled outputs decoded with Schema)
+  schedules/slo_watch.ts    Vercel Schedule SLO sweep (Effect program, ward.sloWatch span)
+  schedules/followups.ts    defineDynamicSchedules: agent-scheduled SLO re-checks
   subagents/                log-forensics, postmortem-writer
   sandbox/                  JustBashSandbox (python + javascript)
-  lib/chaos-cluster.ts      simulated cluster, incidents, postmortems, HMAC helpers
-  lib/storage.ts            Vercel Blob / local JSON storage
-app/                        war-room dashboard (Next.js)
-lib/contracts.ts            shared types and route constants
-tests/                      Vitest unit tests
+  lib/chaos-cluster.ts      simulated cluster, incidents, postmortems, HMAC helpers (Effect programs + Promise facades)
+  lib/storage.ts            WardStorageService: Vercel Blob / local layers, ManagedRuntime cache
+  lib/errors.ts             Data.TaggedError failures
+  lib/effect-schema.ts      toEveSchema: Effect Schema → eve's Standard Schema contract
+  lib/rollback-steps.ts     "use step" helpers for canary_rollback
+  lib/rollback-program.ts   the Effect programs those steps run
+app/                        war-room dashboard (Next.js); use-telemetry.ts decodes feeds with Schema
+lib/contracts.ts            browser-safe Effect Schemas, inferred types and route constants
+tests/                      @effect/vitest unit tests
 evals/                      eve evals + deterministic mock model
 ```
 

@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@12.9.0",
   "imports": {
     "#*": "./agent/*",
     "#evals/*": "./evals/*"
@@ -28,9 +29,10 @@
     "next": "^16.5.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "zod": "4.6.7"
+    "effect": "^4.2.1"
   },
   "devDependencies": {
+    "@effect/vitest": "^4.2.1",
     "@tailwindcss/postcss": "^4.3.5",
     "@types/node": "26.x",
     "@types/react": "^19.3.3",

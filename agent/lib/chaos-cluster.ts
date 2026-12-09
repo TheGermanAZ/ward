@@ -13,31 +13,55 @@
  * - `emit_canary_healthy`: the named service's canary reports healthy and its SLOs recover.
  * - `reset_cluster`: everything back to baseline.
  *
- * Storage: with an explicit `dataDir` (unit tests) documents are plain JSON files under that
- * directory. Otherwise `./storage` decides: Vercel Blob when `BLOB_READ_WRITE_TOKEN` is set, or
- * `WARD_DATA_DIR` / `.data/ward/` on local disk.
+ * Every operation is an Effect program (`*Effect` exports) that needs only `WardStorageService` and
+ * the `Clock`: it decodes stored documents with `Schema.decodeUnknownEffect`, fails with the typed
+ * errors in `./errors`, and runs in a `ward.cluster.*` span. The Promise facades with the original
+ * names (`getClusterState`, `applyChaosAction`, `executeServiceRollback`, ...) run those programs on
+ * the cached storage runtime, so `"use step"` helpers, channels, schedules and tests keep calling
+ * plain async functions. An explicit `dataDir` (unit tests) selects local storage in that directory;
+ * otherwise `./storage` decides (Vercel Blob with `BLOB_READ_WRITE_TOKEN`, else `WARD_DATA_DIR`).
  *
- * This module never reads `defineState` and never imports `eve`, so workflow steps, channel
- * routes, schedules and Vitest can all call it.
+ * This module never reads `defineState` and never imports `eve`.
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
 
-import type {
-  ChaosAction,
-  ClusterState,
-  DeployRecord,
-  IncidentRecord,
-  PostmortemRecord,
-  ServiceHealth,
-  ServiceId,
-  ServiceLogEntry,
-  ServiceStatus,
-  SubscriptionSummary,
+import { Clock, Config, Effect, Exit, Match, Redacted, Schema } from "effect";
+
+import {
+  ClusterStateSchema,
+  IncidentRecordSchema,
+  PostmortemRecordSchema,
+  ServiceIdSchema,
+  type ChaosAction,
+  type ClusterState,
+  type DeployRecord,
+  type IncidentRecord,
+  type PostmortemRecord,
+  type ServiceHealth,
+  type ServiceId,
+  type ServiceLogEntry,
+  type ServiceStatus,
+  type StorageBackend,
+  type SubscriptionSummary,
 } from "../../lib/contracts";
 import { SERVICE_IDS, SLO } from "./cluster-constants";
-import { getJSON, listObjects, putJSON, storageBackend } from "./storage";
+import {
+  ClusterDecodeError,
+  IncidentNotFoundError,
+  InvalidCanaryWeightError,
+  InvalidRecordIdError,
+  RollbackNoopError,
+  ServiceNotFoundError,
+  WebhookSignatureError,
+  type StorageError,
+} from "./errors";
+import {
+  getDecodedEffect,
+  putJSONEffect,
+  runWardStorage,
+  WardStorageService,
+  withStorage,
+} from "./storage";
 
 export type { ChaosAction, ClusterState, IncidentRecord, PostmortemRecord, ServiceId };
 
@@ -94,7 +118,8 @@ const BASELINES: Record<ServiceId, Baseline> = {
 };
 
 /** Faults the chaos actions inject. Stored beside the state and stripped from API responses. */
-type Fault = "checkout_pool_leak" | "billing_upstream_5xx" | "auth_retry_spillover";
+const FaultSchema = Schema.Literals(["checkout_pool_leak", "billing_upstream_5xx", "auth_retry_spillover"]);
+type Fault = typeof FaultSchema.Type;
 
 const BAD_CHECKOUT_VERSION = "v2.14.3";
 
@@ -210,6 +235,12 @@ const BAD_CHECKOUT_DEPLOY: Omit<DeployRecord, "deployedAt"> = {
 // Stored document shape
 // ---------------------------------------------------------------------------------------------
 
+const StoredClusterSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  state: ClusterStateSchema,
+  faults: Schema.Record(Schema.String, FaultSchema),
+});
+
 interface StoredCluster {
   readonly version: 1;
   readonly state: ClusterState;
@@ -220,61 +251,8 @@ const CLUSTER_KEY = "cluster/state.json";
 const INCIDENT_PREFIX = "incidents/";
 const POSTMORTEM_PREFIX = "postmortems/";
 
-// ---------------------------------------------------------------------------------------------
-// Storage adapter: explicit dataDir (tests) or ./storage (Blob or local default)
-// ---------------------------------------------------------------------------------------------
-
-interface DocStore {
-  readonly backend: "vercel-blob" | "local";
-  get<T>(key: string): Promise<T | null>;
-  put(key: string, value: unknown): Promise<void>;
-  /** Keys under `prefix`. */
-  list(prefix: string): Promise<string[]>;
-}
-
-function storeFor(dataDir?: string): DocStore {
-  if (dataDir === undefined) {
-    return {
-      backend: storageBackend(),
-      get: (key) => getJSON(key),
-      async put(key, value) {
-        await putJSON(key, value);
-      },
-      async list(prefix) {
-        return (await listObjects(prefix)).map((object) => object.key);
-      },
-    };
-  }
-  const root = resolve(dataDir);
-  return {
-    backend: "local",
-    async get<T>(key: string) {
-      try {
-        return JSON.parse(await readFile(join(root, key), "utf8")) as T;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw error;
-      }
-    },
-    async put(key, value) {
-      const path = join(root, key);
-      await mkdir(dirname(path), { recursive: true });
-      const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-      await writeFile(tmp, JSON.stringify(value, null, 2), "utf8");
-      await rename(tmp, path);
-    },
-    async list(prefix) {
-      const dir = join(root, prefix);
-      try {
-        const names = await readdir(dir);
-        return names.filter((name) => name.endsWith(".json")).map((name) => `${prefix}${name}`);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-        throw error;
-      }
-    },
-  };
-}
+/** The storage requirement of every cluster program. */
+export type ClusterEnv = WardStorageService;
 
 // ---------------------------------------------------------------------------------------------
 // Telemetry synthesis (deterministic: no Math.random, so tests and evals are stable)
@@ -566,7 +544,11 @@ function samplePostmortem(backend: "vercel-blob" | "local"): PostmortemRecord {
 // Load and save
 // ---------------------------------------------------------------------------------------------
 
-function freshCluster(now: Date, backend: "vercel-blob" | "local", subscriptions: readonly SubscriptionSummary[] = []): StoredCluster {
+function freshCluster(
+  now: Date,
+  backend: StorageBackend,
+  subscriptions: readonly SubscriptionSummary[] = [],
+): StoredCluster {
   return {
     version: 1,
     faults: {},
@@ -580,33 +562,63 @@ function freshCluster(now: Date, backend: "vercel-blob" | "local", subscriptions
   };
 }
 
-async function loadCluster(store: DocStore): Promise<StoredCluster> {
-  const stored = await store.get<StoredCluster>(CLUSTER_KEY);
-  if (stored?.version === 1) return stored;
-  const fresh = freshCluster(new Date(), store.backend);
-  await store.put(CLUSTER_KEY, fresh);
-  await store.put(`${INCIDENT_PREFIX}${SAMPLE_INCIDENT.incidentId}.json`, SAMPLE_INCIDENT);
-  await store.put(`${POSTMORTEM_PREFIX}PM-SAMPLE-0001.json`, samplePostmortem(store.backend));
+const currentDate = Effect.map(Clock.currentTimeMillis, (millis) => new Date(millis));
+
+/** Write a fresh baseline plus the sample incident and postmortem. */
+const seedCluster = Effect.gen(function* () {
+  const storage = yield* WardStorageService;
+  const fresh = freshCluster(yield* currentDate, storage.backend);
+  yield* putJSONEffect(CLUSTER_KEY, fresh);
+  yield* putJSONEffect(`${INCIDENT_PREFIX}${SAMPLE_INCIDENT.incidentId}.json`, SAMPLE_INCIDENT);
+  yield* putJSONEffect(`${POSTMORTEM_PREFIX}PM-SAMPLE-0001.json`, samplePostmortem(storage.backend));
   return fresh;
+}).pipe(Effect.withSpan("ward.cluster.seed"));
+
+/** The stored cluster, seeding it on first read or when the stored document no longer decodes. */
+const loadCluster: Effect.Effect<StoredCluster, StorageError, ClusterEnv> = Effect.gen(function* () {
+  const stored = yield* getDecodedEffect(CLUSTER_KEY, StoredClusterSchema).pipe(
+    Effect.catchTag("ClusterDecodeError", (error) =>
+      Effect.logWarning("[chaos-cluster] stored cluster is unreadable; reseeding", error.issue).pipe(Effect.as(null)),
+    ),
+  );
+  return stored ?? (yield* seedCluster);
+}).pipe(Effect.withSpan("ward.cluster.load"));
+
+/**
+ * Load, transform and save the cluster under the cluster document's lock. `fn` returns the next
+ * cluster plus any extra result the caller needs (such as the versions a rollback moved between).
+ */
+function updateCluster<A, E>(
+  operation: string,
+  fn: (cluster: StoredCluster, now: Date) => Effect.Effect<readonly [StoredCluster, A], E>,
+): Effect.Effect<readonly [ClusterState, A], E | StorageError, ClusterEnv> {
+  return withStorage((storage) =>
+    storage.withLock(
+      CLUSTER_KEY,
+      Effect.gen(function* () {
+        const cluster = yield* loadCluster;
+        const now = yield* currentDate;
+        const [next, extra] = yield* fn(cluster, now);
+        const saved: StoredCluster = {
+          ...next,
+          state: { ...next.state, updatedAt: now.toISOString(), storageBackend: storage.backend },
+        };
+        yield* putJSONEffect(CLUSTER_KEY, saved);
+        return [saved.state, extra] as const;
+      }).pipe(Effect.provideService(WardStorageService, storage)),
+    ),
+  ).pipe(Effect.withSpan(`ward.cluster.${operation}`));
 }
 
-async function saveCluster(store: DocStore, cluster: StoredCluster): Promise<ClusterState> {
-  const next: StoredCluster = {
-    ...cluster,
-    state: { ...cluster.state, updatedAt: new Date().toISOString(), storageBackend: store.backend },
-  };
-  await store.put(CLUSTER_KEY, next);
-  return next.state;
-}
-
-/** Load, transform and save the cluster in one place. */
-async function mutateCluster(
-  dataDir: string | undefined,
+/** `updateCluster` for pure transitions that return only the next cluster. */
+function mutateCluster(
+  operation: string,
   fn: (cluster: StoredCluster, now: Date) => StoredCluster,
-): Promise<ClusterState> {
-  const store = storeFor(dataDir);
-  const cluster = await loadCluster(store);
-  return saveCluster(store, fn(cluster, new Date()));
+): Effect.Effect<ClusterState, StorageError, ClusterEnv> {
+  return Effect.map(
+    updateCluster(operation, (cluster, now) => Effect.succeed([fn(cluster, now), undefined] as const)),
+    ([state]) => state,
+  );
 }
 
 function mapService(
@@ -630,183 +642,189 @@ function withFault(cluster: StoredCluster, id: ServiceId, fault: Fault | undefin
   return { ...cluster, faults };
 }
 
-export function isServiceId(value: unknown): value is ServiceId {
-  return typeof value === "string" && (SERVICE_IDS as readonly string[]).includes(value);
+/** Healing checkout-api (rollback, drain or healthy canary) also ends its retry storm on auth-edge. */
+function clearAuthSpillover(cluster: StoredCluster, now: Date): StoredCluster {
+  if (cluster.faults["auth-edge"] !== "auth_retry_spillover") return cluster;
+  return mapService(withFault(cluster, "auth-edge", undefined), "auth-edge", (service) =>
+    recompute(service, undefined, now),
+  );
 }
 
-function requireService(state: ClusterState, id: ServiceId): ServiceHealth {
+export const isServiceId: (value: unknown) => value is ServiceId = Schema.is(ServiceIdSchema);
+
+function requireService(state: ClusterState, id: ServiceId): Effect.Effect<ServiceHealth, ServiceNotFoundError> {
   const service = state.services.find((candidate) => candidate.id === id);
-  if (!service) throw new Error(`Unknown service: ${id}`);
-  return service;
+  return service ? Effect.succeed(service) : Effect.fail(new ServiceNotFoundError({ serviceId: id }));
+}
+
+function validateRecordId(id: string): Effect.Effect<string, InvalidRecordIdError> {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id) ? Effect.succeed(id) : Effect.fail(new InvalidRecordIdError({ id }));
+}
+
+/** Drop `undefined` values so optional keys validate and serialize the same way. */
+function compact<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as T;
 }
 
 // ---------------------------------------------------------------------------------------------
-// Public API
+// Chaos transitions (pure) and their dispatch
+// ---------------------------------------------------------------------------------------------
+
+type Transition = (cluster: StoredCluster, now: Date) => StoredCluster;
+
+const deployBadCheckout: Transition = (cluster, now) => {
+  let next = withFault(cluster, "checkout-api", "checkout_pool_leak");
+  next = withFault(next, "auth-edge", "auth_retry_spillover");
+  next = mapService(next, "checkout-api", (service) =>
+    recompute(service, "checkout_pool_leak", now, {
+      previousVersion: service.activeVersion === BAD_CHECKOUT_VERSION ? service.previousVersion : service.activeVersion,
+      activeVersion: BAD_CHECKOUT_VERSION,
+      canaryWeightPct: 50,
+      recentDeploys: [
+        { ...BAD_CHECKOUT_DEPLOY, deployedAt: minutesAgo(now, 9) },
+        ...service.recentDeploys.filter((deploy) => deploy.version !== BAD_CHECKOUT_VERSION),
+      ].slice(0, 5),
+    }),
+  );
+  return mapService(next, "auth-edge", (service) => recompute(service, "auth_retry_spillover", now));
+};
+
+const injectBilling5xx: Transition = (cluster, now) =>
+  mapService(withFault(cluster, "billing-worker", "billing_upstream_5xx"), "billing-worker", (service) =>
+    recompute(service, "billing_upstream_5xx", now),
+  );
+
+const healCanary =
+  (serviceId: ServiceId): Transition =>
+  (cluster, now) => {
+    const next = mapService(withFault(cluster, serviceId, undefined), serviceId, (service) =>
+      recompute(service, undefined, now),
+    );
+    return serviceId === "checkout-api" ? clearAuthSpillover(next, now) : next;
+  };
+
+const resetCluster: Transition = (cluster, now) =>
+  freshCluster(now, cluster.state.storageBackend, cluster.state.subscriptions);
+
+/** The transition for a chaos action, matched exhaustively on its `action` tag. */
+export function chaosTransition(action: ChaosAction): Transition {
+  return Match.value(action).pipe(
+    Match.when({ action: "deploy_bad_checkout" }, () => deployBadCheckout),
+    Match.when({ action: "inject_billing_5xx" }, () => injectBilling5xx),
+    Match.when({ action: "emit_canary_healthy" }, ({ serviceId }) => healCanary(serviceId ?? "checkout-api")),
+    Match.when({ action: "reset_cluster" }, () => resetCluster),
+    Match.exhaustive,
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Effect API
 // ---------------------------------------------------------------------------------------------
 
 /** The current cluster, creating and seeding it on first read. */
-export async function getClusterState(dataDir?: string): Promise<ClusterState> {
-  const store = storeFor(dataDir);
-  return (await loadCluster(store)).state;
+export const getClusterStateEffect: Effect.Effect<ClusterState, StorageError, ClusterEnv> = Effect.map(
+  loadCluster,
+  (cluster) => cluster.state,
+).pipe(Effect.withSpan("ward.cluster.state"));
+
+export function getServiceEffect(
+  serviceId: ServiceId,
+): Effect.Effect<ServiceHealth, StorageError | ServiceNotFoundError, ClusterEnv> {
+  return Effect.flatMap(getClusterStateEffect, (state) => requireService(state, serviceId)).pipe(
+    Effect.withSpan("ward.cluster.service", { attributes: { "ward.service": serviceId } }),
+  );
 }
 
-/** One service's health, or a thrown error for an unknown ID. */
-export async function getService(serviceId: ServiceId, dataDir?: string): Promise<ServiceHealth> {
-  return requireService(await getClusterState(dataDir), serviceId);
+export function applyChaosActionEffect(action: ChaosAction): Effect.Effect<ClusterState, StorageError, ClusterEnv> {
+  return mutateCluster(`chaos.${action.action}`, chaosTransition(action));
 }
 
-/** Apply a chaos action from the dashboard or the telemetry channel. */
-export async function applyChaosAction(action: ChaosAction, dataDir?: string): Promise<ClusterState> {
-  switch (action.action) {
-    case "deploy_bad_checkout":
-      return mutateCluster(dataDir, (cluster, now) => {
-        let next = withFault(cluster, "checkout-api", "checkout_pool_leak");
-        next = withFault(next, "auth-edge", "auth_retry_spillover");
-        next = mapService(next, "checkout-api", (service) =>
-          recompute(service, "checkout_pool_leak", now, {
-            previousVersion: service.activeVersion === BAD_CHECKOUT_VERSION ? service.previousVersion : service.activeVersion,
-            activeVersion: BAD_CHECKOUT_VERSION,
-            canaryWeightPct: 50,
-            recentDeploys: [
-              { ...BAD_CHECKOUT_DEPLOY, deployedAt: minutesAgo(now, 9) },
-              ...service.recentDeploys.filter((deploy) => deploy.version !== BAD_CHECKOUT_VERSION),
-            ].slice(0, 5),
-          }),
-        );
-        next = mapService(next, "auth-edge", (service) => recompute(service, "auth_retry_spillover", now));
-        return next;
-      });
-    case "inject_billing_5xx":
-      return mutateCluster(dataDir, (cluster, now) =>
-        mapService(withFault(cluster, "billing-worker", "billing_upstream_5xx"), "billing-worker", (service) =>
-          recompute(service, "billing_upstream_5xx", now),
-        ),
-      );
-    case "emit_canary_healthy": {
-      const serviceId = action.serviceId ?? "checkout-api";
-      return mutateCluster(dataDir, (cluster, now) => {
-        let next = withFault(cluster, serviceId, undefined);
-        next = mapService(next, serviceId, (service) => recompute(service, undefined, now));
-        // Healing checkout also ends the retry spillover on auth-edge.
-        if (serviceId === "checkout-api" && next.faults["auth-edge"] === "auth_retry_spillover") {
-          next = withFault(next, "auth-edge", undefined);
-          next = mapService(next, "auth-edge", (service) => recompute(service, undefined, now));
-        }
-        return next;
-      });
-    }
-    case "reset_cluster":
-      return mutateCluster(dataDir, (cluster, now) =>
-        freshCluster(now, cluster.state.storageBackend, cluster.state.subscriptions),
-      );
-    default: {
-      const unknown: never = action;
-      throw new Error(`Unknown chaos action: ${JSON.stringify(unknown)}`);
-    }
-  }
+export interface RollbackOutcome {
+  readonly state: ClusterState;
+  readonly rolledBackFrom: string;
+  readonly rolledBackTo: string;
 }
 
-/**
- * Roll `serviceId` back to `targetVersion` (default: its previous version), clearing the fault the
- * bad version carried and returning all traffic to the restored version.
- */
-export async function executeServiceRollback(
+export function executeServiceRollbackEffect(
   serviceId: ServiceId,
   targetVersion?: string,
-  dataDir?: string,
-): Promise<{ state: ClusterState; rolledBackFrom: string; rolledBackTo: string }> {
-  let rolledBackFrom = "";
-  let rolledBackTo = "";
-  const state = await mutateCluster(dataDir, (cluster, now) => {
-    const service = requireService(cluster.state, serviceId);
-    rolledBackFrom = service.activeVersion;
-    rolledBackTo = targetVersion ?? service.previousVersion;
-    if (rolledBackTo === rolledBackFrom) {
-      throw new Error(`${serviceId} already runs ${rolledBackFrom}; nothing to roll back.`);
-    }
-    // A rollback only cures faults a deploy introduced. An upstream outage survives it.
-    const fault = cluster.faults[serviceId];
-    const curedFault = fault === "checkout_pool_leak" ? undefined : fault;
-    let next = withFault(cluster, serviceId, curedFault);
-    next = mapService(next, serviceId, (current) =>
-      recompute(current, curedFault, now, {
-        activeVersion: rolledBackTo,
-        previousVersion: rolledBackFrom,
-        canaryWeightPct: 100,
-        recentLogs: [],
-      }),
-    );
-    if (serviceId === "checkout-api" && next.faults["auth-edge"] === "auth_retry_spillover") {
-      next = withFault(next, "auth-edge", undefined);
-      next = mapService(next, "auth-edge", (current) => recompute(current, undefined, now));
-    }
-    return next;
-  });
-  return { state, rolledBackFrom, rolledBackTo };
+): Effect.Effect<RollbackOutcome, StorageError | ServiceNotFoundError | RollbackNoopError, ClusterEnv> {
+  return updateCluster("rollback", (cluster, now) =>
+    Effect.gen(function* () {
+      const service = yield* requireService(cluster.state, serviceId);
+      const rolledBackFrom = service.activeVersion;
+      const rolledBackTo = targetVersion ?? service.previousVersion;
+      if (rolledBackTo === rolledBackFrom) {
+        return yield* new RollbackNoopError({ serviceId, version: rolledBackFrom });
+      }
+      // A rollback only cures faults a deploy introduced. An upstream outage survives it.
+      const fault = cluster.faults[serviceId];
+      const curedFault = fault === "checkout_pool_leak" ? undefined : fault;
+      let next = withFault(cluster, serviceId, curedFault);
+      next = mapService(next, serviceId, (current) =>
+        recompute(current, curedFault, now, {
+          activeVersion: rolledBackTo,
+          previousVersion: rolledBackFrom,
+          canaryWeightPct: 100,
+          recentLogs: [],
+        }),
+      );
+      if (serviceId === "checkout-api") next = clearAuthSpillover(next, now);
+      return [next, { rolledBackFrom, rolledBackTo }] as const;
+    }),
+  ).pipe(Effect.map(([state, versions]) => ({ state, ...versions })));
 }
 
 /**
  * Set the share of traffic (0–100) the newest version (`activeVersion`) receives; the rest goes to
  * `previousVersion`. Draining a bad canary to 0% stops the bleeding without a rollback.
  */
-export async function shiftCanaryWeight(
+export function shiftCanaryWeightEffect(
   serviceId: ServiceId,
   weightPct: number,
-  dataDir?: string,
-): Promise<ClusterState> {
+): Effect.Effect<ClusterState, StorageError | InvalidCanaryWeightError, ClusterEnv> {
   if (!Number.isFinite(weightPct) || weightPct < 0 || weightPct > 100) {
-    throw new Error(`Canary weight must be between 0 and 100, got ${weightPct}.`);
+    return Effect.fail(new InvalidCanaryWeightError({ weightPct }));
   }
-  return mutateCluster(dataDir, (cluster, now) => {
-    let next = mapService(cluster, serviceId, (service) =>
+  return mutateCluster("canary", (cluster, now) => {
+    const next = mapService(cluster, serviceId, (service) =>
       recompute(service, cluster.faults[serviceId], now, { canaryWeightPct: Math.round(weightPct) }),
     );
     // With the leaking canary drained, its retry storm on auth-edge stops too.
-    if (
-      serviceId === "checkout-api" &&
-      weightPct === 0 &&
-      next.faults["auth-edge"] === "auth_retry_spillover"
-    ) {
-      next = withFault(next, "auth-edge", undefined);
-      next = mapService(next, "auth-edge", (service) => recompute(service, undefined, now));
-    }
-    return next;
+    return serviceId === "checkout-api" && weightPct === 0 ? clearAuthSpillover(next, now) : next;
   });
 }
 
-/** Open or clear the remediation gate the dashboard shows (the agent's own gate lives in session state). */
-export async function setRemediationGate(
+export function setRemediationGateEffect(
   gate: ClusterState["remediationGate"],
   activeIncidentId: string | undefined,
-  dataDir?: string,
-): Promise<ClusterState> {
-  return mutateCluster(dataDir, (cluster) => ({
-    ...cluster,
-    state: { ...cluster.state, remediationGate: gate, activeIncidentId },
-  }));
+): Effect.Effect<ClusterState, StorageError, ClusterEnv> {
+  return mutateCluster("gate", (cluster) => {
+    const { activeIncidentId: _previous, ...rest } = cluster.state;
+    return {
+      ...cluster,
+      state: { ...rest, remediationGate: gate, ...(activeIncidentId === undefined ? {} : { activeIncidentId }) },
+    };
+  });
 }
 
-/** Record or refresh one subscription for the dashboard's subscription list. */
-export async function recordSubscription(
+export function recordSubscriptionEffect(
   summary: SubscriptionSummary,
-  dataDir?: string,
-): Promise<ClusterState> {
-  return mutateCluster(dataDir, (cluster) => {
+): Effect.Effect<ClusterState, StorageError, ClusterEnv> {
+  return mutateCluster("subscription", (cluster) => {
     const others = cluster.state.subscriptions.filter(
       (existing) => !(existing.eventName === summary.eventName && existing.serviceId === summary.serviceId),
     );
-    return { ...cluster, state: { ...cluster.state, subscriptions: [...others, summary] } };
+    return { ...cluster, state: { ...cluster.state, subscriptions: [...others, compact(summary)] } };
   });
 }
 
-/** Stamp `lastTriggeredAt` on the subscriptions matching an emitted event. */
-export async function markSubscriptionTriggered(
+export function markSubscriptionTriggeredEffect(
   eventName: SubscriptionSummary["eventName"],
   serviceId: ServiceId,
   at: string,
-  dataDir?: string,
-): Promise<ClusterState> {
-  return mutateCluster(dataDir, (cluster) => ({
+): Effect.Effect<ClusterState, StorageError, ClusterEnv> {
+  return mutateCluster("subscription.triggered", (cluster) => ({
     ...cluster,
     state: {
       ...cluster.state,
@@ -819,72 +837,204 @@ export async function markSubscriptionTriggered(
   }));
 }
 
-/** Save the latest Code Mode correlation stats for the dashboard. */
-export async function recordCodeModeStats(
+export function recordCodeModeStatsEffect(
   stats: NonNullable<ClusterState["codeModeLastStats"]>,
-  dataDir?: string,
-): Promise<ClusterState> {
-  return mutateCluster(dataDir, (cluster) => ({
+): Effect.Effect<ClusterState, StorageError, ClusterEnv> {
+  return mutateCluster("codeMode", (cluster) => ({
     ...cluster,
     state: { ...cluster.state, codeModeLastStats: stats },
   }));
 }
 
-export async function listIncidents(dataDir?: string): Promise<IncidentRecord[]> {
-  const store = storeFor(dataDir);
-  await loadCluster(store);
-  const keys = await store.list(INCIDENT_PREFIX);
-  const records = await Promise.all(keys.map((key) => store.get<IncidentRecord>(key)));
-  return records
-    .filter((record): record is IncidentRecord => record !== null)
-    .sort((a, b) => b.diagnosedAt.localeCompare(a.diagnosedAt));
+/** Decode every `.json` record directly under `prefix`, skipping (and logging) unreadable ones. */
+function listRecords<S extends Schema.Codec<any, any, never, never>>(
+  prefix: string,
+  schema: S,
+): Effect.Effect<Array<S["Type"]>, StorageError, ClusterEnv> {
+  return Effect.gen(function* () {
+    yield* loadCluster;
+    const objects = yield* withStorage((storage) => storage.list(prefix));
+    const keys = objects
+      .map((object) => object.key)
+      .filter((key) => key.endsWith(".json") && !key.slice(prefix.length).includes("/"));
+    const records = yield* Effect.forEach(
+      keys,
+      (key) =>
+        getDecodedEffect(key, schema).pipe(
+          Effect.catchTag("ClusterDecodeError", (error) =>
+            Effect.logWarning("[chaos-cluster] skipping unreadable record", error.key, error.issue).pipe(Effect.as(null)),
+          ),
+        ),
+      { concurrency: 8 },
+    );
+    return records.filter((record): record is S["Type"] => record !== null);
+  });
 }
 
-export async function getIncident(incidentId: string, dataDir?: string): Promise<IncidentRecord | null> {
-  assertRecordId(incidentId);
-  const store = storeFor(dataDir);
-  await loadCluster(store);
-  return store.get<IncidentRecord>(`${INCIDENT_PREFIX}${incidentId}.json`);
+export const listIncidentsEffect: Effect.Effect<IncidentRecord[], StorageError, ClusterEnv> = Effect.map(
+  listRecords(INCIDENT_PREFIX, IncidentRecordSchema),
+  (records) => records.sort((a, b) => b.diagnosedAt.localeCompare(a.diagnosedAt)),
+).pipe(Effect.withSpan("ward.cluster.incidents.list"));
+
+export function getIncidentEffect(
+  incidentId: string,
+): Effect.Effect<IncidentRecord | null, StorageError | ClusterDecodeError | InvalidRecordIdError, ClusterEnv> {
+  return Effect.gen(function* () {
+    const id = yield* validateRecordId(incidentId);
+    yield* loadCluster;
+    return yield* getDecodedEffect(`${INCIDENT_PREFIX}${id}.json`, IncidentRecordSchema);
+  }).pipe(Effect.withSpan("ward.cluster.incidents.get", { attributes: { "ward.incident": incidentId } }));
 }
 
-/** Create or overwrite an incident by `incidentId`. */
-export async function recordIncident(incident: IncidentRecord, dataDir?: string): Promise<IncidentRecord> {
-  assertRecordId(incident.incidentId);
-  const store = storeFor(dataDir);
-  await loadCluster(store);
-  await store.put(`${INCIDENT_PREFIX}${incident.incidentId}.json`, incident);
-  return incident;
+/** Like `getIncidentEffect`, but a missing incident is an `IncidentNotFoundError`. */
+export function requireIncidentEffect(
+  incidentId: string,
+): Effect.Effect<
+  IncidentRecord,
+  StorageError | ClusterDecodeError | InvalidRecordIdError | IncidentNotFoundError,
+  ClusterEnv
+> {
+  return Effect.flatMap(getIncidentEffect(incidentId), (incident) =>
+    incident ? Effect.succeed(incident) : Effect.fail(new IncidentNotFoundError({ incidentId })),
+  );
 }
 
-export async function listPostmortems(dataDir?: string): Promise<PostmortemRecord[]> {
-  const store = storeFor(dataDir);
-  await loadCluster(store);
-  const keys = await store.list(POSTMORTEM_PREFIX);
-  const records = await Promise.all(keys.map((key) => store.get<PostmortemRecord>(key)));
-  return records
-    .filter((record): record is PostmortemRecord => record !== null)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+/** Create or overwrite an incident by `incidentId`, validating it against `IncidentRecordSchema`. */
+export function recordIncidentEffect(
+  incident: IncidentRecord,
+): Effect.Effect<IncidentRecord, StorageError | ClusterDecodeError | InvalidRecordIdError, ClusterEnv> {
+  return Effect.gen(function* () {
+    const id = yield* validateRecordId(incident.incidentId);
+    const key = `${INCIDENT_PREFIX}${id}.json`;
+    const valid = yield* Schema.decodeUnknownEffect(IncidentRecordSchema)(compact(incident)).pipe(
+      Effect.mapError((error) => new ClusterDecodeError({ key, issue: error.message })),
+    );
+    yield* loadCluster;
+    yield* putJSONEffect(key, valid);
+    return valid;
+  }).pipe(Effect.withSpan("ward.cluster.incidents.record", { attributes: { "ward.incident": incident.incidentId } }));
 }
+
+export const listPostmortemsEffect: Effect.Effect<PostmortemRecord[], StorageError, ClusterEnv> = Effect.map(
+  listRecords(POSTMORTEM_PREFIX, PostmortemRecordSchema),
+  (records) => records.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+).pipe(Effect.withSpan("ward.cluster.postmortems.list"));
 
 /** Create or overwrite a postmortem by `postmortemId`, stamping the backend that stored it. */
-export async function savePostmortem(pm: PostmortemRecord, dataDir?: string): Promise<PostmortemRecord> {
-  assertRecordId(pm.postmortemId);
-  const store = storeFor(dataDir);
-  await loadCluster(store);
-  const saved: PostmortemRecord = { ...pm, storageBackend: store.backend };
-  await store.put(`${POSTMORTEM_PREFIX}${pm.postmortemId}.json`, saved);
-  return saved;
-}
-
-function assertRecordId(id: string): void {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) {
-    throw new Error(`Invalid record id: ${id}`);
-  }
+export function savePostmortemEffect(
+  pm: PostmortemRecord,
+): Effect.Effect<PostmortemRecord, StorageError | ClusterDecodeError | InvalidRecordIdError, ClusterEnv> {
+  return Effect.gen(function* () {
+    const id = yield* validateRecordId(pm.postmortemId);
+    const key = `${POSTMORTEM_PREFIX}${id}.json`;
+    const storage = yield* WardStorageService;
+    const saved = yield* Schema.decodeUnknownEffect(PostmortemRecordSchema)({
+      ...compact(pm),
+      storageBackend: storage.backend,
+    }).pipe(Effect.mapError((error) => new ClusterDecodeError({ key, issue: error.message })));
+    yield* loadCluster;
+    yield* putJSONEffect(key, saved);
+    return saved;
+  }).pipe(Effect.withSpan("ward.cluster.postmortems.save", { attributes: { "ward.postmortem": pm.postmortemId } }));
 }
 
 /** Services currently breaching an SLO. */
 export function breachingServices(state: ClusterState): ServiceHealth[] {
   return state.services.filter((service) => service.status !== "healthy");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Promise facades (same names and signatures as before the Effect refactor)
+// ---------------------------------------------------------------------------------------------
+
+/** Run a cluster program: on local storage in `dataDir` when given, else on the configured backend. */
+export function runCluster<A, E>(program: Effect.Effect<A, E, ClusterEnv>, dataDir?: string): Promise<A> {
+  return runWardStorage(program, dataDir);
+}
+
+/** The current cluster, creating and seeding it on first read. */
+export function getClusterState(dataDir?: string): Promise<ClusterState> {
+  return runCluster(getClusterStateEffect, dataDir);
+}
+
+/** One service's health; rejects with `ServiceNotFoundError` for an unknown ID. */
+export function getService(serviceId: ServiceId, dataDir?: string): Promise<ServiceHealth> {
+  return runCluster(getServiceEffect(serviceId), dataDir);
+}
+
+/** Apply a chaos action from the dashboard or the telemetry channel. */
+export function applyChaosAction(action: ChaosAction, dataDir?: string): Promise<ClusterState> {
+  return runCluster(applyChaosActionEffect(action), dataDir);
+}
+
+/**
+ * Roll `serviceId` back to `targetVersion` (default: its previous version), clearing the fault the
+ * bad version carried and returning all traffic to the restored version.
+ */
+export function executeServiceRollback(
+  serviceId: ServiceId,
+  targetVersion?: string,
+  dataDir?: string,
+): Promise<RollbackOutcome> {
+  return runCluster(executeServiceRollbackEffect(serviceId, targetVersion), dataDir);
+}
+
+export function shiftCanaryWeight(serviceId: ServiceId, weightPct: number, dataDir?: string): Promise<ClusterState> {
+  return runCluster(shiftCanaryWeightEffect(serviceId, weightPct), dataDir);
+}
+
+/** Open or clear the remediation gate the dashboard shows (the agent's own gate lives in session state). */
+export function setRemediationGate(
+  gate: ClusterState["remediationGate"],
+  activeIncidentId: string | undefined,
+  dataDir?: string,
+): Promise<ClusterState> {
+  return runCluster(setRemediationGateEffect(gate, activeIncidentId), dataDir);
+}
+
+/** Record or refresh one subscription for the dashboard's subscription list. */
+export function recordSubscription(summary: SubscriptionSummary, dataDir?: string): Promise<ClusterState> {
+  return runCluster(recordSubscriptionEffect(summary), dataDir);
+}
+
+/** Stamp `lastTriggeredAt` on the subscriptions matching an emitted event. */
+export function markSubscriptionTriggered(
+  eventName: SubscriptionSummary["eventName"],
+  serviceId: ServiceId,
+  at: string,
+  dataDir?: string,
+): Promise<ClusterState> {
+  return runCluster(markSubscriptionTriggeredEffect(eventName, serviceId, at), dataDir);
+}
+
+/** Save the latest Code Mode correlation stats for the dashboard. */
+export function recordCodeModeStats(
+  stats: NonNullable<ClusterState["codeModeLastStats"]>,
+  dataDir?: string,
+): Promise<ClusterState> {
+  return runCluster(recordCodeModeStatsEffect(stats), dataDir);
+}
+
+export function listIncidents(dataDir?: string): Promise<IncidentRecord[]> {
+  return runCluster(listIncidentsEffect, dataDir);
+}
+
+export function getIncident(incidentId: string, dataDir?: string): Promise<IncidentRecord | null> {
+  return runCluster(getIncidentEffect(incidentId), dataDir);
+}
+
+/** Create or overwrite an incident by `incidentId`. */
+export function recordIncident(incident: IncidentRecord, dataDir?: string): Promise<IncidentRecord> {
+  return runCluster(recordIncidentEffect(incident), dataDir);
+}
+
+export function listPostmortems(dataDir?: string): Promise<PostmortemRecord[]> {
+  return runCluster(listPostmortemsEffect, dataDir);
+}
+
+/** Create or overwrite a postmortem by `postmortemId`, stamping the backend that stored it. */
+export function savePostmortem(pm: PostmortemRecord, dataDir?: string): Promise<PostmortemRecord> {
+  return runCluster(savePostmortemEffect(pm), dataDir);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -940,21 +1090,45 @@ export function renderPostmortemMarkdown(draft: PostmortemDraft): string {
 
 export const TELEMETRY_SIGNATURE_HEADER = "x-ward-signature";
 
+/** `WARD_TELEMETRY_SECRET`, redacted so it never prints; `None` when unset. */
+export const telemetrySecretConfig = Config.option(Config.Redacted("WARD_TELEMETRY_SECRET"));
+
+export type TelemetrySecret = string | Redacted.Redacted<string>;
+
+function reveal(secret: TelemetrySecret): string {
+  return Redacted.isRedacted(secret) ? Redacted.value(secret) : secret;
+}
+
 /** Sign a raw request body: `sha256=<hex HMAC-SHA256(secret, body)>`. */
-export function signTelemetryPayload(rawBody: string, secret: string): string {
-  return `sha256=${createHmac("sha256", secret).update(rawBody, "utf8").digest("hex")}`;
+export function signTelemetryPayload(rawBody: string, secret: TelemetrySecret): string {
+  return `sha256=${createHmac("sha256", reveal(secret)).update(rawBody, "utf8").digest("hex")}`;
 }
 
 /** Constant-time check of a `sha256=<hex>` signature over the exact raw body. */
+export function verifyTelemetrySignatureEffect(
+  rawBody: string,
+  signatureHeader: string | null,
+  secret: TelemetrySecret | undefined,
+): Effect.Effect<void, WebhookSignatureError> {
+  return Effect.gen(function* () {
+    const key = secret === undefined ? "" : reveal(secret);
+    if (!key) return yield* new WebhookSignatureError({ reason: "missing_secret" });
+    if (!signatureHeader) return yield* new WebhookSignatureError({ reason: "missing_header" });
+    const match = /^sha256=([0-9a-f]{64})$/i.exec(signatureHeader.trim());
+    if (!match) return yield* new WebhookSignatureError({ reason: "malformed" });
+    const expected = Buffer.from(signTelemetryPayload(rawBody, key).slice("sha256=".length), "hex");
+    const received = Buffer.from(match[1]!.toLowerCase(), "hex");
+    if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
+      return yield* new WebhookSignatureError({ reason: "mismatch" });
+    }
+  }).pipe(Effect.withSpan("ward.cluster.verifySignature"));
+}
+
+/** Boolean form of `verifyTelemetrySignatureEffect`. */
 export function verifyTelemetrySignature(
   rawBody: string,
   signatureHeader: string | null,
-  secret: string,
+  secret: TelemetrySecret,
 ): boolean {
-  if (!secret || !signatureHeader) return false;
-  const match = /^sha256=([0-9a-f]{64})$/i.exec(signatureHeader.trim());
-  if (!match) return false;
-  const expected = Buffer.from(signTelemetryPayload(rawBody, secret).slice("sha256=".length), "hex");
-  const received = Buffer.from(match[1]!.toLowerCase(), "hex");
-  return expected.length === received.length && timingSafeEqual(expected, received);
+  return Exit.isSuccess(Effect.runSyncExit(verifyTelemetrySignatureEffect(rawBody, signatureHeader, secret)));
 }
