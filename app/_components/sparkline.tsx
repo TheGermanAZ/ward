@@ -1,59 +1,44 @@
-import type { ServiceStatus } from "@/lib/contracts";
-
-/** The page threshold the remediation gate opens at. */
-export const ERROR_THRESHOLD_PCT = 5;
-
-const STROKE: Record<ServiceStatus, string> = {
-  healthy: "var(--info)",
-  degraded: "var(--warn)",
-  critical: "var(--crit)",
-};
+const H = 32;
+const PAD = 3;
 
 /**
- * Inline SVG 5xx sparkline on a fixed floor (at least 6%), with a dashed line at the 5% page
- * threshold so a breach reads as "crossed the line" rather than "went up a bit".
+ * The fleet table's trend: the last checks as a line over a faint area, with the SLO as a dashed
+ * rule. Colour comes from the row (ink when over the SLO, the one blue for a live incident).
  */
 export function Sparkline({
   values,
-  status,
+  threshold,
   label,
-  threshold = ERROR_THRESHOLD_PCT,
 }: {
   readonly values: readonly number[];
-  readonly status: ServiceStatus;
+  readonly threshold: number;
   readonly label: string;
-  readonly threshold?: number;
 }) {
-  const w = 100;
-  const h = 26;
-  const max = Math.max(threshold + 1, ...values);
-  const y = (value: number) => h - 2 - (value / max) * (h - 4);
-  const thresholdY = y(threshold).toFixed(1);
+  const max = Math.max(threshold * 1.35, ...values);
+  const y = (value: number) => H - PAD - (value / max) * (H - PAD * 2);
+  const ty = y(threshold).toFixed(2);
 
   if (values.length < 2) {
     return (
-      <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="block h-[26px] w-full overflow-visible" role="img" aria-label={`${label}: not enough data`}>
-        <line x1="0" x2={w} y1={thresholdY} y2={thresholdY} stroke="var(--line2)" strokeDasharray="2 3" vectorEffect="non-scaling-stroke" />
-      </svg>
+      <span className="spark" role="img" aria-label={`${label}: not enough checks yet`}>
+        <svg viewBox={`0 0 100 ${H}`} preserveAspectRatio="none" aria-hidden>
+          <line className="slo" x1="0" x2="100" y1={ty} y2={ty} />
+        </svg>
+      </span>
     );
   }
 
-  const points = values.map((value, index) => [(index / (values.length - 1)) * w, y(value)] as const);
-  const line = points.map(([px, py], index) => `${index ? "L" : "M"}${px.toFixed(1)} ${py.toFixed(1)}`).join(" ");
-  const stroke = STROKE[status];
-  const latest = values[values.length - 1]!;
+  const points = values.map((value, index) => `${((index / (values.length - 1)) * 100).toFixed(2)},${y(value).toFixed(2)}`);
+  const endPct = (y(values[values.length - 1]!) / H) * 100;
 
   return (
-    <svg
-      viewBox={`0 0 ${w} ${h}`}
-      preserveAspectRatio="none"
-      className="block h-[26px] w-full overflow-visible"
-      role="img"
-      aria-label={`${label}: ${values.length} checks, latest ${latest.toFixed(2)}%, threshold ${threshold}%`}
-    >
-      <line x1="0" x2={w} y1={thresholdY} y2={thresholdY} stroke="var(--line2)" strokeDasharray="2 3" vectorEffect="non-scaling-stroke" />
-      <path d={`${line} L${w} ${h} L0 ${h}Z`} fill={stroke} opacity={0.14} />
-      <path d={line} fill="none" stroke={stroke} strokeWidth="1.6" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-    </svg>
+    <span className="spark" role="img" aria-label={label}>
+      <svg viewBox={`0 0 100 ${H}`} preserveAspectRatio="none" aria-hidden>
+        <path className="area" d={`M0,${H} L${points.join(" L")} L100,${H} Z`} />
+        <line className="slo" x1="0" x2="100" y1={ty} y2={ty} />
+        <path className="line" d={`M${points.join(" L")}`} />
+      </svg>
+      <i className="end" style={{ top: `${endPct.toFixed(1)}%` }} />
+    </span>
   );
 }

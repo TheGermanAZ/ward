@@ -61,7 +61,7 @@ class GenUiBoundary extends Component<{ readonly children: ReactNode }, { readon
   override render() {
     if (this.state.error) {
       return (
-        <p className="rounded-md border border-crit/30 bg-crit/5 p-2 font-mono text-[12px] text-crit-t">
+        <p className="err">
           Could not render this card: {this.state.error}
         </p>
       );
