@@ -44,9 +44,9 @@ export function DiffLines({ text }: { readonly text: string }) {
           line.startsWith("+++") || line.startsWith("---")
             ? "text-ink-3"
             : line.startsWith("+")
-              ? "bg-ok/10 text-ok"
+              ? "bg-ok/10 text-ok-t"
               : line.startsWith("-")
-                ? "bg-crit/10 text-crit"
+                ? "bg-crit/10 text-crit-t"
                 : line.startsWith("@@")
                   ? "text-violet"
                   : "text-ink-2";

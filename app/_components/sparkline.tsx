@@ -1,65 +1,59 @@
-import { useId } from "react";
+import type { ServiceStatus } from "@/lib/contracts";
+
+/** The page threshold the remediation gate opens at. */
+export const ERROR_THRESHOLD_PCT = 5;
+
+const STROKE: Record<ServiceStatus, string> = {
+  healthy: "var(--info)",
+  degraded: "var(--warn)",
+  critical: "var(--crit)",
+};
 
 /**
- * Inline SVG sparkline: an area fill under a line, scaled to its own min/max so small
- * shifts stay visible. The last point is marked so the current value reads at a glance.
+ * Inline SVG 5xx sparkline on a fixed floor (at least 6%), with a dashed line at the 5% page
+ * threshold so a breach reads as "crossed the line" rather than "went up a bit".
  */
 export function Sparkline({
   values,
-  stroke,
+  status,
   label,
-  width = 132,
-  height = 32,
+  threshold = ERROR_THRESHOLD_PCT,
 }: {
   readonly values: readonly number[];
-  readonly stroke: string;
+  readonly status: ServiceStatus;
   readonly label: string;
-  readonly width?: number;
-  readonly height?: number;
+  readonly threshold?: number;
 }) {
-  const gradientId = useId();
+  const w = 100;
+  const h = 26;
+  const max = Math.max(threshold + 1, ...values);
+  const y = (value: number) => h - 2 - (value / max) * (h - 4);
+  const thresholdY = y(threshold).toFixed(1);
 
   if (values.length < 2) {
     return (
-      <svg width={width} height={height} role="img" aria-label={`${label}: not enough data`}>
-        <line x1="0" x2={width} y1={height / 2} y2={height / 2} stroke="var(--color-line-strong)" strokeDasharray="2 3" />
+      <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="block h-[26px] w-full overflow-visible" role="img" aria-label={`${label}: not enough data`}>
+        <line x1="0" x2={w} y1={thresholdY} y2={thresholdY} stroke="var(--line2)" strokeDasharray="2 3" vectorEffect="non-scaling-stroke" />
       </svg>
     );
   }
 
-  const pad = 2;
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const span = max - min || 1;
-  const step = (width - pad * 2) / (values.length - 1);
-  const points = values.map((value, index) => {
-    const x = pad + index * step;
-    const y = pad + (height - pad * 2) * (1 - (value - min) / span);
-    return [x, y] as const;
-  });
-  const line = points.map(([x, y], index) => `${index === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const area = `${line} L${points[points.length - 1]![0].toFixed(1)},${height} L${points[0]![0].toFixed(1)},${height} Z`;
-  const [lastX, lastY] = points[points.length - 1]!;
+  const points = values.map((value, index) => [(index / (values.length - 1)) * w, y(value)] as const);
+  const line = points.map(([px, py], index) => `${index ? "L" : "M"}${px.toFixed(1)} ${py.toFixed(1)}`).join(" ");
+  const stroke = STROKE[status];
+  const latest = values[values.length - 1]!;
 
   return (
     <svg
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
+      viewBox={`0 0 ${w} ${h}`}
+      preserveAspectRatio="none"
+      className="block h-[26px] w-full overflow-visible"
       role="img"
-      aria-label={`${label}: ${values.length} samples, latest ${values[values.length - 1]}`}
-      className="overflow-visible"
+      aria-label={`${label}: ${values.length} checks, latest ${latest.toFixed(2)}%, threshold ${threshold}%`}
     >
-      <defs>
-        <linearGradient id={gradientId} x1="0" x2="0" y1="0" y2="1">
-          <stop offset="0%" stopColor={stroke} stopOpacity="0.28" />
-          <stop offset="100%" stopColor={stroke} stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      <path d={area} fill={`url(#${gradientId})`} />
-      <path d={line} fill="none" stroke={stroke} strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" />
-      <circle cx={lastX} cy={lastY} r="2.5" fill={stroke} />
-      <circle cx={lastX} cy={lastY} r="5" fill={stroke} opacity="0.2" />
+      <line x1="0" x2={w} y1={thresholdY} y2={thresholdY} stroke="var(--line2)" strokeDasharray="2 3" vectorEffect="non-scaling-stroke" />
+      <path d={`${line} L${w} ${h} L0 ${h}Z`} fill={stroke} opacity={0.14} />
+      <path d={line} fill="none" stroke={stroke} strokeWidth="1.6" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
     </svg>
   );
 }

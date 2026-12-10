@@ -3,9 +3,9 @@
 import { track } from "@vercel/analytics";
 import type { ToolUIPart } from "ai";
 import { APPROVE_OPTION_ID, DENY_OPTION_ID, type InteractionOption } from "eve/events";
-import type { Interaction } from "eve/react";
-import { Ban, Check, LoaderCircle, ShieldCheck, Undo2 } from "lucide-react";
-import { useState } from "react";
+import type { EveToolPart, Interaction } from "eve/react";
+import { Check, ChevronsDown, Info, LoaderCircle, ShieldCheck, Undo2, X } from "lucide-react";
+import { type ReactNode, useId, useState } from "react";
 import {
   Confirmation,
   ConfirmationAccepted,
@@ -16,7 +16,6 @@ import {
   ConfirmationTitle,
   type ToolUIPartApproval,
 } from "@/components/ai-elements/confirmation";
-import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { previewJson } from "./util";
 
@@ -26,6 +25,17 @@ const DEFAULT_APPROVAL_OPTIONS: readonly InteractionOption[] = [
   { id: APPROVE_OPTION_ID, label: "Approve", style: "primary" },
   { id: DENY_OPTION_ID, label: "Reject", style: "danger" },
 ];
+
+/** The `canary_rollback` durable run, as the interlock shows it. */
+const LADDER = [
+  { step: "detect_burn", word: "5xx burn found" },
+  { step: "snapshot_canary", word: "Canary saved" },
+  { step: "await_approval", word: "Your call" },
+  { step: "shift_traffic", word: "Traffic moves" },
+  { step: "verify_slo", word: "SLO checked" },
+] as const;
+
+type StepState = "done" | "now" | "stop" | "";
 
 /**
  * Where an eve interaction stands, in AI Elements' `Confirmation` vocabulary. Open with no
@@ -50,26 +60,69 @@ export function confirmationStateOf(interaction: Interaction): {
   return { state: "approval-requested", approval: { id } };
 }
 
+function isStopAnswer(optionId: string | undefined): boolean {
+  return optionId === "cancel" || optionId === DENY_OPTION_ID;
+}
+
+/** The five-step ladder for a rollback interaction, from the interaction and its tool call. */
+function ladderOf(interaction: Interaction, callState: EveToolPart["state"] | undefined): readonly StepState[] {
+  const optionId = interaction.answer?.optionId;
+  const stopped = (interaction.status === "settled" && interaction.outcome !== "accepted") || isStopAnswer(optionId);
+  if (stopped) return ["done", "done", "stop", "", ""];
+  if (interaction.status !== "settled" && interaction.answer === undefined) return ["done", "done", "now", "", ""];
+  if (callState === "completed") return ["done", "done", "done", "done", "done"];
+  if (callState === "failed" || callState === "cancelled" || callState === "rejected") return ["done", "done", "done", "stop", ""];
+  // Answered; the durable run is moving traffic and then checking the SLO.
+  return ["done", "done", "done", "now", ""];
+}
+
+function runLabel(interaction: Interaction, ladder: readonly StepState[]): { readonly text: string; readonly tone: string; readonly run: string } {
+  if (ladder[2] === "now") return { text: "Awaiting operator", tone: "text-warn-t", run: "awaiting" };
+  if (ladder[2] === "stop") return { text: interaction.status === "settled" && interaction.outcome !== "accepted" ? "Closed" : "Cancelled", tone: "text-ink-3", run: "declined" };
+  if (ladder[4] === "done") return { text: "Rolled back", tone: "text-ok-t", run: "complete" };
+  if (ladder[3] === "stop") return { text: "Run failed", tone: "text-crit-t", run: "declined" };
+  return { text: "Shifting traffic", tone: "text-info-t", run: "shifting" };
+}
+
 /**
- * Inline card for a `ctx.ask` / approval-gated call, built on AI Elements' `Confirmation`. It
- * keeps every authored option (approve / drain / cancel …) and an operator note, and stays
- * answerable until eve settles the interaction: `respond()` resolving only means eve accepted
- * the answer, not that it decided.
+ * Tactile hardware switch styling over the shadcn `Button` `ghost` variant (which sets no base
+ * background), merged with twMerge so these fills win in both finishes.
+ */
+const HW_BASE =
+  "h-auto min-h-10 gap-[7px] rounded-[9px] border px-2.5 py-1.5 text-[13px] font-semibold transition-[transform,box-shadow,filter] active:translate-y-0.5 disabled:opacity-100 disabled:shadow-none disabled:border-line disabled:bg-panel disabled:bg-none disabled:text-ink-3";
+const HW_KEY =
+  "border-key-edge bg-key-bot bg-gradient-to-b from-key-top to-key-bot text-ink shadow-[0_2px_0_var(--key-edge),inset_0_1px_0_var(--key-hi)] hover:bg-key-bot hover:text-ink hover:brightness-105 dark:hover:bg-key-bot";
+const HW_APPROVE =
+  "col-span-full border-crit-fill bg-crit-fill text-on-crit shadow-[0_2px_0_color-mix(in_srgb,var(--crit-fill)_60%,#000)] hover:bg-crit-fill hover:text-on-crit hover:brightness-110 dark:hover:bg-crit-fill";
+const HW_PRIMARY =
+  "col-span-full border-ok-fill bg-ok-fill text-on-ok shadow-[0_2px_0_color-mix(in_srgb,var(--ok-fill)_60%,#000)] hover:bg-ok-fill hover:text-on-ok hover:brightness-110 dark:hover:bg-ok-fill";
+
+/**
+ * The durable interlock for a `ctx.ask` / approval-gated call, built on AI Elements'
+ * `Confirmation`. It keeps every authored option (approve / drain / cancel …) and an operator
+ * note, and stays answerable until eve settles the interaction: `respond()` resolving only means
+ * eve accepted the answer, not that it decided.
  */
 export function ApprovalCard({
   interaction,
   callName,
   callInput,
+  callState,
   respond,
+  onNote,
   disabled,
 }: {
   readonly interaction: Interaction;
   readonly callName?: string;
   readonly callInput?: unknown;
+  readonly callState?: EveToolPart["state"];
   readonly respond: RespondFn;
+  /** Sends an operator note to the Commander when the question itself takes no free text. */
+  readonly onNote?: (note: string) => void;
   readonly disabled: boolean;
 }) {
   const { request } = interaction;
+  const noteId = useId();
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState<string | undefined>();
   const [error, setError] = useState<string | undefined>();
@@ -79,24 +132,30 @@ export function ApprovalCard({
   const options = request.options && request.options.length > 0 ? request.options : request.kind === "approval" ? DEFAULT_APPROVAL_OPTIONS : [];
   const freeform = request.allowFreeform === true || options.length === 0;
   const settled = interaction.status === "settled";
-  const pendingAnswer = !settled && interaction.answer !== undefined;
   const chosen = interaction.answer?.optionId ? options.find((option) => option.id === interaction.answer?.optionId) : undefined;
   const details = flattenInput(callInput);
   const { state, approval } = confirmationStateOf(interaction);
+  const ladder = ladderOf(interaction, callState);
+  const status = isRollback
+    ? runLabel(interaction, ladder)
+    : settled
+      ? { text: interaction.outcome ?? "Settled", tone: interaction.outcome === "accepted" ? "text-ok-t" : "text-ink-3", run: interaction.outcome === "accepted" ? "complete" : "declined" }
+      : interaction.answer
+        ? { text: "Answer sent", tone: "text-info-t", run: "shifting" }
+        : { text: "Awaiting operator", tone: "text-warn-t", run: "awaiting" };
 
   async function submit(optionId: string | undefined) {
     setError(undefined);
     setSubmitting(optionId ?? "text");
     const text = note.trim();
     if (isRollback) {
-      track("rollback_decision", {
-        option: optionId ?? "freeform",
-        tool: callName ?? request.kind,
-        withNote: text.length > 0,
-      });
+      track("rollback_decision", { option: optionId ?? "freeform", tool: callName ?? request.kind, withNote: text.length > 0 });
     }
     try {
-      await respond([{ interactionId: interaction.interactionId, ...(optionId ? { optionId } : {}), ...(text ? { text } : {}) }]);
+      const sendText = text.length > 0 && (freeform || optionId === undefined);
+      await respond([{ interactionId: interaction.interactionId, ...(optionId ? { optionId } : {}), ...(sendText ? { text } : {}) }]);
+      if (text.length > 0 && !sendText) onNote?.(text);
+      setNote("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -105,123 +164,117 @@ export function ApprovalCard({
   }
 
   const outcomeLine = (
-    <p className="text-[11.5px] text-ink-3">
-      {pendingAnswer ? "Submitted " : interaction.outcome === "accepted" || interaction.outcome === "declined" ? "Operator chose " : "Closed: "}
-      <span className="font-medium text-ink-2">{chosen?.label ?? interaction.answer?.text ?? interaction.reason ?? interaction.outcome}</span>
-      {chosen && interaction.answer?.text ? <span> — “{interaction.answer.text}”</span> : null}
+    <p className="m-0 text-[12px] text-ink-2">
+      {settled ? "Operator chose " : "Sent "}
+      <b className="font-semibold">{chosen ? switchLabel(chosen, isRollback) : (interaction.answer?.text ?? interaction.reason ?? interaction.outcome)}</b>
+      {chosen && interaction.answer?.text ? <>, with the note &ldquo;{interaction.answer.text}&rdquo;</> : null}.
     </p>
   );
 
   return (
     <section
       id={`approval-${interaction.interactionId}`}
-      aria-label={isRollback ? "Rollback approval" : "Operator decision"}
-      className="scroll-mt-24"
+      aria-label={isRollback ? "Canary rollback approval" : "Operator decision"}
+      className="wd-lock scroll-mt-24"
+      data-run={status.run}
       data-agent-hidden
     >
-      <Confirmation
-        approval={approval}
-        state={state}
-        className={cn(
-          "gap-0 overflow-hidden rounded-lg p-0",
-          settled
-            ? interaction.outcome === "accepted"
-              ? "border-ok/30 bg-ok/[0.03]"
-              : "border-line bg-panel-2/40"
-            : "border-warn/50 bg-warn/[0.04] shadow-[0_0_0_3px_rgb(245_165_36/0.08)]",
-        )}
-      >
-        <header className="col-span-2 flex items-center gap-2 border-b border-line/70 px-3 py-2">
-          {isRollback ? <Undo2 className="size-3.5 text-warn" /> : <ShieldCheck className="size-3.5 text-warn" />}
-          <p className="text-[12px] font-semibold text-ink">
-            {request.title ?? (isRollback ? "Canary rollback approval" : request.kind === "approval" ? "Approval required" : "Commander question")}
-          </p>
-          <span className="ml-auto font-mono text-[10px] uppercase tracking-wider">
-            {settled ? (
-              <span className={interaction.outcome === "accepted" ? "text-ok" : "text-ink-3"}>{interaction.outcome}</span>
-            ) : pendingAnswer ? (
-              <span className="text-info">answer submitted</span>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-warn">
-                <span className="size-1.5 animate-pulse-dot rounded-full bg-warn" /> awaiting operator
-              </span>
-            )}
+      <Confirmation approval={approval} state={state} className="block rounded-none border-0 bg-transparent p-0 text-ink">
+        <header className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-panel px-3 py-2.5">
+          {isRollback ? <Undo2 className="size-3.5 flex-none text-warn-t" aria-hidden /> : <ShieldCheck className="size-3.5 flex-none text-warn-t" aria-hidden />}
+          <b className="min-w-0 text-[13px] font-semibold break-words">
+            {isRollback ? "Canary rollback approval" : (request.title ?? (request.kind === "approval" ? "Approval required" : "Commander question"))}
+          </b>
+          <span className={cn("ml-auto inline-flex items-center gap-1.5 text-[12px] font-semibold whitespace-nowrap", status.tone)} role="status">
+            <span className={cn("size-[7px] rounded-full bg-current", status.run === "awaiting" && "animate-pulse-dot")} aria-hidden />
+            {status.text}
           </span>
         </header>
 
-        <div className="col-span-2 space-y-2.5 px-3 py-2.5">
-          <ConfirmationTitle className="block whitespace-pre-wrap text-[12.5px] leading-relaxed text-ink-2">
+        <div className="grid gap-2.5 px-3 pt-2.5 pb-3">
+          <ConfirmationTitle className="m-0 block text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2">
+            {isRollback && callName ? (
+              <>
+                <code className="font-mono text-[12px] font-medium text-ink">{callName}</code>
+                {": "}
+              </>
+            ) : null}
             {request.prompt}
           </ConfirmationTitle>
 
+          {isRollback ? (
+            <ol className="wd-ladder" aria-label="Durable run progress">
+              {LADDER.map((rung, index) => (
+                <li key={rung.step} data-s={ladder[index]}>
+                  <span className="wd-pip">{ladder[index] === "done" ? <Check className="size-2.5" strokeWidth={2.6} aria-hidden /> : null}</span>
+                  <span>{rung.step}</span>
+                  <span className="wd-ladder-word">
+                    {rung.word}
+                    <span className="sr-only">
+                      {ladder[index] === "done" ? ", done" : ladder[index] === "now" ? ", in progress" : ladder[index] === "stop" ? ", stopped" : ", pending"}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ol>
+          ) : null}
+
           {details.length > 0 ? (
-            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-canvas px-2.5 py-2 font-mono text-[11px]">
+            <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-lg border border-line bg-panel px-2.5 py-2 font-mono text-[11.5px]">
               {details.map(([key, value]) => (
                 <div key={key} className="contents">
                   <dt className="text-ink-3">{key}</dt>
-                  <dd className="break-all text-ink">{value}</dd>
+                  <dd className="m-0 break-all text-ink">{value}</dd>
                 </div>
               ))}
             </dl>
           ) : callInput !== undefined ? (
-            <pre className="max-h-40 overflow-auto rounded-md border border-line bg-canvas p-2 font-mono text-[11px] text-ink-2">{previewJson(callInput, 800)}</pre>
+            <pre className="m-0 max-h-40 overflow-auto rounded-lg border border-line bg-panel p-2 font-mono text-[11.5px] text-ink-2">{previewJson(callInput, 800)}</pre>
           ) : null}
 
           {request.link ? (
-            <a href={request.link.url} target="_blank" rel="noreferrer" className="inline-block text-[12px] text-info hover:underline">
+            <a href={request.link.url} target="_blank" rel="noreferrer" className="text-[12px] text-info-t hover:underline">
               {request.link.label ?? request.link.url}
             </a>
           ) : null}
 
           <ConfirmationRequest>
-            {freeform ? (
-              <Textarea
-                value={note}
-                onChange={(event) => setNote(event.target.value)}
-                rows={2}
-                disabled={disabled}
-                aria-label={options.length > 0 ? "Operator note" : "Answer"}
-                placeholder={options.length > 0 ? "Optional note for the Commander…" : "Type your answer…"}
-                className="min-h-0 resize-none border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink placeholder:text-ink-3 focus-visible:border-line-strong focus-visible:ring-0 dark:bg-canvas md:text-[12px]"
-              />
+            {freeform || isRollback ? (
+              <div>
+                <label htmlFor={noteId} className="mb-1 block text-[12px] text-ink-3">
+                  {options.length > 0 ? "Operator note, optional. The Commander adds it to the incident timeline." : "Your answer"}
+                </label>
+                <input
+                  id={noteId}
+                  type="text"
+                  maxLength={240}
+                  value={note}
+                  onChange={(event) => setNote(event.target.value)}
+                  disabled={disabled}
+                  placeholder={options.length > 0 ? "Example: rc1 changed the cart serializer" : "Type your answer"}
+                  className="w-full rounded-lg border border-line-strong bg-panel px-2.5 py-[7px] text-[12.5px] text-ink outline-none placeholder:text-ink-3 focus-visible:border-info disabled:opacity-60"
+                />
+              </div>
             ) : null}
           </ConfirmationRequest>
 
-          <ConfirmationActions className="justify-start self-stretch gap-1.5">
+          <ConfirmationActions className="grid grid-cols-2 gap-2" data-agent-confirm="Decides a production rollback; only the operator answers this">
             {options.map((option) => {
               // The tool's authored style wins; ids only fill in for bare approval prompts.
               const style = option.style ?? (option.id === APPROVE_OPTION_ID ? "primary" : option.id === DENY_OPTION_ID ? "danger" : "default");
-              const destructiveConfirm = style === "danger" && option.id === APPROVE_OPTION_ID;
-              const primary = style === "primary" || destructiveConfirm;
-              const danger = style === "danger";
+              const approve = option.id === APPROVE_OPTION_ID || option.id === "approve";
+              const look = approve && (style === "danger" || isRollback) ? HW_APPROVE : style === "primary" ? HW_PRIMARY : HW_KEY;
               return (
                 <ConfirmationAction
                   key={option.id}
-                  title={option.description}
+                  title={option.description ?? option.label}
                   disabled={disabled || submitting !== undefined}
                   onClick={() => void submit(option.id)}
-                  variant={primary ? "default" : "outline"}
-                  className={cn(
-                    "h-auto gap-1.5 px-3 py-1.5 text-[12px] font-semibold",
-                    destructiveConfirm
-                      ? "bg-crit text-white hover:bg-crit hover:brightness-110"
-                      : primary
-                        ? "bg-ok text-canvas hover:bg-ok hover:brightness-110"
-                        : danger
-                          ? "border-crit/40 bg-transparent text-crit hover:bg-crit/10 hover:text-crit dark:bg-transparent"
-                          : "border-line bg-transparent text-ink-2 hover:border-line-strong hover:text-ink dark:bg-transparent",
-                  )}
+                  variant="ghost"
+                  className={cn(HW_BASE, look)}
                 >
-                  {submitting === option.id ? (
-                    <LoaderCircle className="size-3.5 animate-spin" />
-                  ) : destructiveConfirm ? (
-                    <Undo2 className="size-3.5" />
-                  ) : primary ? (
-                    <Check className="size-3.5" />
-                  ) : danger ? (
-                    <Ban className="size-3.5" />
-                  ) : null}
-                  {primary && isRollback && option.label === "Approve" ? "Approve rollback" : option.label}
+                  {submitting === option.id ? <LoaderCircle className="size-3.5 animate-spin" aria-hidden /> : switchIcon(option, approve)}
+                  {switchLabel(option, isRollback)}
                 </ConfirmationAction>
               );
             })}
@@ -229,9 +282,10 @@ export function ApprovalCard({
               <ConfirmationAction
                 disabled={disabled || submitting !== undefined || note.trim().length === 0}
                 onClick={() => void submit(undefined)}
-                className="h-auto gap-1.5 bg-ink px-3 py-1.5 text-[12px] font-semibold text-canvas hover:bg-ink/90"
+                variant="ghost"
+                className={cn(HW_BASE, HW_KEY, "col-span-full")}
               >
-                {submitting ? <LoaderCircle className="size-3.5 animate-spin" /> : null}
+                {submitting ? <LoaderCircle className="size-3.5 animate-spin" aria-hidden /> : null}
                 Send answer
               </ConfirmationAction>
             ) : null}
@@ -240,11 +294,81 @@ export function ApprovalCard({
           <ConfirmationAccepted>{outcomeLine}</ConfirmationAccepted>
           <ConfirmationRejected>{outcomeLine}</ConfirmationRejected>
 
-          {error ? <p className="font-mono text-[11px] text-crit">{error}</p> : null}
+          <p className="m-0 flex items-start gap-1.5 text-[12px] leading-snug text-ink-3" aria-live="polite">
+            <Info className="mt-0.5 size-3 flex-none" aria-hidden />
+            {hintFor(status.run, options)}
+          </p>
+
+          {error ? <p className="m-0 font-mono text-[12px] text-crit-t">{error}</p> : null}
         </div>
       </Confirmation>
     </section>
   );
+}
+
+/** The resting interlock when no rollback is open. */
+export function IdleInterlock() {
+  return (
+    <section className="wd-lock" data-run="idle" aria-label="Canary rollback approval">
+      <header className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-panel px-3 py-2.5">
+        <Undo2 className="size-3.5 flex-none text-ink-3" aria-hidden />
+        <b className="text-[13px] font-semibold">Canary rollback approval</b>
+        <span className="ml-auto inline-flex items-center gap-1.5 text-[12px] font-semibold text-ink-3">
+          <span className="size-[7px] rounded-full bg-current" aria-hidden />
+          No run
+        </span>
+      </header>
+      <div className="grid gap-2.5 px-3 pt-2.5 pb-3">
+        <p className="m-0 text-[12.5px] leading-relaxed text-ink-2">
+          No rollback requested. <code className="font-mono text-[12px] font-medium text-ink">canary_rollback</code> asks here when the Commander wants
+          one.
+        </p>
+        <ol className="wd-ladder" aria-label="Durable run progress">
+          {LADDER.map((rung) => (
+            <li key={rung.step} data-s="">
+              <span className="wd-pip" />
+              <span>{rung.step}</span>
+              <span className="wd-ladder-word">{rung.word}</span>
+            </li>
+          ))}
+        </ol>
+        <p className="m-0 flex items-start gap-1.5 text-[12px] leading-snug text-ink-3">
+          <Info className="mt-0.5 size-3 flex-none" aria-hidden />
+          The switches unlock when the Commander requests a rollback.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function switchLabel(option: InteractionOption, isRollback: boolean): string {
+  if (!isRollback) return option.label;
+  if (option.id === "approve" || option.id === APPROVE_OPTION_ID) return "Approve rollback";
+  if (option.id === "drain") return "Drain canary";
+  if (option.id === "cancel" || option.id === DENY_OPTION_ID) return "Cancel";
+  return option.label;
+}
+
+function switchIcon(option: InteractionOption, approve: boolean): ReactNode {
+  if (approve) return <Undo2 className="size-3.5" aria-hidden />;
+  if (option.id === "drain") return <ChevronsDown className="size-3.5" aria-hidden />;
+  if (option.id === "cancel" || option.id === DENY_OPTION_ID || option.style === "danger") return <X className="size-3.5" aria-hidden />;
+  return <Check className="size-3.5" aria-hidden />;
+}
+
+function hintFor(run: string, options: readonly InteractionOption[]): string {
+  switch (run) {
+    case "awaiting":
+      return options.some((option) => option.id === "drain")
+        ? "Drain moves canary traffic back to the stable version but keeps the canary deployed for debugging."
+        : "The run holds, using no compute, until you decide.";
+    case "shifting":
+      return "Moving traffic. The run is durable, so it resumes if this page reloads.";
+    case "complete":
+      return "Done. The gate relocks and the postmortem lands in Postmortems.";
+    default:
+      return "Nothing changed. Press Investigate to ask again.";
+  }
 }
 
 /** Flat primitive fields of a call input, for the "what will this rollback do" summary. */

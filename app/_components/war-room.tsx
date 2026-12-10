@@ -2,13 +2,15 @@
 
 import { activeTurn, openInteractions } from "eve/events";
 import { useEveAgent } from "eve/react";
-import { useCallback, useState } from "react";
+import { track } from "@vercel/analytics";
+import { useCallback, useEffect, useState } from "react";
 import type { ClusterState, IncidentRecord, ServiceHealth } from "@/lib/contracts";
 import { ChaosStrip } from "./chaos-strip";
+import { CodeModeCard } from "./code-mode-card";
 import { CommanderStream } from "./commander-stream";
-import { OpsDrawer, type DrawerTab } from "./ops-drawer";
+import { type InspectorTab, OpsInspector } from "./ops-drawer";
 import { ServiceGrid } from "./service-grid";
-import { StatusBar } from "./status-bar";
+import { type GateReading, StatusBar } from "./status-bar";
 import { useUiAgentBridge } from "./ui-agent-bridge";
 import { useTelemetry } from "./use-telemetry";
 import { SERVICE_ORDER } from "./util";
@@ -23,8 +25,9 @@ function writeSessionToUrl(sessionId: string | undefined) {
 export function WarRoom({ initialSessionId }: { readonly initialSessionId: string | undefined }) {
   const telemetry = useTelemetry();
   useUiAgentBridge();
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>("incidents");
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("briefing");
+  // The cluster reports locked/unlocked; a lock the war room saw close after arming is "relocked".
+  const [sawUnlocked, setSawUnlocked] = useState(false);
 
   const agent = useEveAgent({
     initialSession: initialSessionId ? { sessionId: initialSessionId, streamIndex: 0 } : undefined,
@@ -39,6 +42,27 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
   const pendingApprovals = openInteractions(agent.view).filter(
     (item) => item.request.kind !== "sign-in" && item.status === "open",
   );
+
+  const clusterGate = cluster?.remediationGate;
+  useEffect(() => {
+    if (clusterGate === "unlocked") setSawUnlocked(true);
+  }, [clusterGate]);
+  const gate: GateReading | undefined =
+    clusterGate === undefined ? undefined : clusterGate === "unlocked" ? "unlocked" : sawUnlocked ? "relocked" : "locked";
+
+  const { runChaos, refreshAll } = telemetry;
+  const onChaos = useCallback(
+    (action: Parameters<typeof runChaos>[0]) => {
+      // A reset starts the gate's story over.
+      if (action.action === "reset_cluster") setSawUnlocked(false);
+      void runChaos(action);
+    },
+    [runChaos],
+  );
+  const checkNow = useCallback(() => {
+    track("slo_check_now");
+    void refreshAll();
+  }, [refreshAll]);
 
   const dispatch = useCallback(
     (message: string, focus?: Record<string, unknown>) => {
@@ -76,7 +100,6 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
 
   const investigateIncident = useCallback(
     (incident: IncidentRecord) => {
-      setDrawerOpen(false);
       dispatch(buildInvestigationPrompt(cluster, incident), { incidentId: incident.incidentId });
     },
     [cluster, dispatch],
@@ -90,63 +113,71 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
   const jumpToApproval = useCallback(() => {
     const first = pendingApprovals[0];
     if (!first) return;
-    document.getElementById(`approval-${first.interactionId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    const card = document.getElementById(`approval-${first.interactionId}`);
+    if (!card) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    card.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+    card.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
   }, [pendingApprovals]);
 
   return (
     <div className="war-grid min-h-dvh">
-      <StatusBar
-        cluster={cluster}
-        clusterError={telemetry.cluster.error}
-        lastFetchedAt={telemetry.cluster.lastFetchedAt}
-        openIncidentCount={openIncidents.length}
-        drawerOpen={drawerOpen}
-        onToggleDrawer={() => setDrawerOpen((value) => !value)}
-        onRefresh={() => void telemetry.refreshAll()}
-        awaitingApproval={pendingApprovals.length > 0}
-        onJumpToApproval={jumpToApproval}
-      />
-
-      <main className="mx-auto max-w-[1680px] space-y-4 px-4 py-4 sm:px-6">
-        <ChaosStrip
-          pending={telemetry.pendingChaos}
-          result={telemetry.chaosResult}
-          onChaos={(action) => void telemetry.runChaos(action)}
-          onInvestigate={investigateActive}
-          investigating={investigating}
-          activeIncidentId={cluster?.activeIncidentId}
+      <main className="mx-auto w-full max-w-[1280px] px-3 py-3 sm:px-4 sm:py-4" aria-label="Ward incident war room">
+        <StatusBar
+          cluster={cluster}
+          clusterError={telemetry.cluster.error}
+          lastFetchedAt={telemetry.cluster.lastFetchedAt}
+          gate={gate}
+          awaitingApproval={pendingApprovals.length > 0}
+          onJumpToApproval={jumpToApproval}
+          onCheckNow={checkNow}
         />
 
-        <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_440px] 2xl:grid-cols-[minmax(0,1fr)_500px]">
-          <ServiceGrid
-            cluster={cluster}
-            error={telemetry.cluster.error}
-            loading={telemetry.cluster.loading}
-            incidents={incidents}
-            onRetry={() => void telemetry.cluster.refresh()}
-            onInvestigateService={investigateService}
-            investigating={investigating}
-          />
-          <div className="h-[70dvh] xl:sticky xl:top-[68px] xl:h-[calc(100dvh-84px)]">
-            <CommanderStream agent={agent} onNewInvestigation={newInvestigation} />
+        <ChaosStrip
+          cluster={cluster}
+          pending={telemetry.pendingChaos}
+          result={telemetry.chaosResult}
+          onChaos={onChaos}
+          onCheckNow={checkNow}
+        />
+
+        <ServiceGrid
+          cluster={cluster}
+          error={telemetry.cluster.error}
+          loading={telemetry.cluster.loading}
+          incidents={incidents}
+          onRetry={() => void telemetry.cluster.refresh()}
+          onInvestigateService={investigateService}
+          investigating={investigating}
+        />
+
+        <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+          <div className="grid min-w-0 grid-cols-1 gap-3">
+            <OpsInspector
+              tab={inspectorTab}
+              onTab={setInspectorTab}
+              cluster={cluster}
+              subscriptions={cluster?.subscriptions ?? []}
+              incidents={telemetry.incidents}
+              postmortems={telemetry.postmortems}
+              onRefresh={() => void refreshAll()}
+              onInvestigateIncident={investigateIncident}
+              investigating={investigating}
+              currentSessionId={agent.session?.sessionId}
+            />
+            <CodeModeCard stats={cluster?.codeModeLastStats} />
+          </div>
+          <div className="min-w-0">
+            <CommanderStream
+              agent={agent}
+              onNewInvestigation={newInvestigation}
+              onInvestigate={investigateActive}
+              investigating={investigating}
+              activeIncidentId={cluster?.activeIncidentId}
+            />
           </div>
         </div>
       </main>
-
-      <OpsDrawer
-        open={drawerOpen}
-        tab={drawerTab}
-        onTab={setDrawerTab}
-        onClose={() => setDrawerOpen(false)}
-        cluster={cluster}
-        subscriptions={cluster?.subscriptions ?? []}
-        incidents={telemetry.incidents}
-        postmortems={telemetry.postmortems}
-        onRefresh={() => void telemetry.refreshAll()}
-        onInvestigateIncident={investigateIncident}
-        investigating={investigating}
-        currentSessionId={agent.session?.sessionId}
-      />
     </div>
   );
 }

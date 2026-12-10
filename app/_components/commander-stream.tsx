@@ -1,8 +1,8 @@
 "use client";
 
 import { activeTurn, activity } from "eve/events";
-import type { EveMessage, EveMessagePart, EveToolPart, UseEveAgentReturn } from "eve/react";
-import { Cpu, Plus, Send, Sparkles, Square, TriangleAlert } from "lucide-react";
+import type { EveMessage, EveMessagePart, EveToolPart, Interaction, UseEveAgentReturn } from "eve/react";
+import { Bot, Cpu, LoaderCircle, Paperclip, Plus, Radar, Send, Sparkles, Square, TriangleAlert } from "lucide-react";
 import { useMemo, useState } from "react";
 import { CodeBlock } from "@/components/ai-elements/code-block";
 import {
@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { splitJsonRenderSegments } from "../_lib/gen-ui";
-import { ApprovalCard, type RespondFn } from "./approval-card";
+import { ApprovalCard, IdleInterlock, type RespondFn } from "./approval-card";
 import { GenUiRenderer } from "./gen-ui-renderer";
 import { previewJson } from "./util";
 
@@ -36,9 +36,15 @@ const SUGGESTIONS: readonly string[] = [
 export function CommanderStream({
   agent,
   onNewInvestigation,
+  onInvestigate,
+  investigating,
+  activeIncidentId,
 }: {
   readonly agent: UseEveAgentReturn;
   readonly onNewInvestigation: () => void;
+  readonly onInvestigate: () => void;
+  readonly investigating: boolean;
+  readonly activeIncidentId: string | undefined;
 }) {
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | undefined>();
@@ -62,89 +68,99 @@ export function CommanderStream({
   }
 
   const respond: RespondFn = (answers) => agent.respond(answers.map((answer) => ({ ...answer })));
+  const sendNote = (note: string) => {
+    void agent.send(`Operator note for the incident timeline: ${note}`).catch((error: unknown) => setSendError(String(error)));
+  };
+  // The latest decision docks in the interlock under the composer; the stream points to it.
+  const docked = useMemo(() => latestDecision(agent.messages), [agent.messages]);
 
   return (
-    <section aria-label="Commander stream" className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-line bg-panel">
-      <header className="flex items-center gap-2.5 border-b border-line px-4 py-2.5">
-        <span className="relative grid size-6 place-items-center rounded-md bg-gradient-to-br from-info/30 to-violet/30 ring-1 ring-line-strong">
-          <Sparkles className="size-3.5 text-ink" />
-        </span>
-        <div className="min-w-0 leading-tight">
-          <p className="text-[13px] font-semibold">Commander</p>
-          <p className="truncate font-mono text-[10.5px] text-ink-3">{describeActivity(current, agent.status)}</p>
+    <section className="wd-panel flex min-h-0 flex-col" aria-labelledby="h-cmd">
+      <div className="wd-hd items-center">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-6 flex-none place-items-center rounded-[7px] border border-line-strong bg-panel-2 text-info-t">
+            <Bot className="size-3.5" aria-hidden />
+          </span>
+          <div className="min-w-0">
+            <h2 id="h-cmd" className="wd-h2">
+              Commander eve
+            </h2>
+            <p className="m-0 truncate text-[12px] text-ink-3" aria-live="polite">
+              {describeActivity(current, agent.status)}
+            </p>
+          </div>
         </div>
-        <div className="ml-auto flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1.5">
           {turn !== undefined ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={() => void agent.cancel().catch((error: unknown) => setSendError(String(error)))}
-              className="border-line bg-transparent text-[11px] text-ink-2 hover:border-crit/40 hover:bg-transparent hover:text-crit dark:bg-transparent"
-            >
-              <Square className="size-3" /> Stop
-            </Button>
+            <button type="button" className="wd-btn-s" onClick={() => void agent.cancel().catch((error: unknown) => setSendError(String(error)))}>
+              <Square className="size-3" aria-hidden /> Stop
+            </button>
           ) : null}
-          <Button
+          <button type="button" className="wd-btn-s" onClick={onNewInvestigation} title="Start a fresh Commander session">
+            <Plus className="size-3" aria-hidden /> New
+          </button>
+          <button
             type="button"
-            variant="ghost"
-            size="xs"
-            onClick={onNewInvestigation}
-            title="Start a fresh Commander session"
-            className="text-[11px] text-ink-3 hover:bg-panel-2 hover:text-ink"
+            onClick={onInvestigate}
+            disabled={investigating || resuming}
+            title="Triage all 4 services in Code Mode. Rollbacks wait for your approval."
+            className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-2.5 py-1.5 text-[12.5px] font-semibold whitespace-nowrap text-canvas transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            <Plus className="size-3" /> New
-          </Button>
+            {investigating ? <LoaderCircle className="size-3.5 animate-spin" aria-hidden /> : <Radar className="size-3.5" aria-hidden />}
+            {investigating ? "Triaging" : activeIncidentId ? "Investigate" : "Investigate cluster"}
+            {activeIncidentId && !investigating ? <span className="font-mono text-[11.5px] opacity-85">{activeIncidentId}</span> : null}
+          </button>
         </div>
-      </header>
+      </div>
 
-      <Conversation className="min-h-0">
-        <ConversationContent className="gap-4 px-4 py-4">
+      <Conversation className="h-[clamp(260px,46dvh,520px)] min-h-0 flex-none rounded-lg border border-line bg-panel-2">
+        <ConversationContent className="gap-3 px-3 py-3">
           {agent.messages.length === 0 ? (
-            <ConversationEmptyState className="py-10">
-              <p className="text-[13px] font-medium text-ink">No investigation running</p>
-              <p className="max-w-[300px] text-[12px] text-ink-3">
-                Start a chaos drill, then press <span className="text-ink-2">Investigate active incident</span>. The Commander triages all
-                four services in Code Mode and asks you before it rolls anything back.
+            <ConversationEmptyState className="items-start p-3 text-left sm:p-5">
+              <p className="m-0 text-[12.5px] text-ink-3">
+                <b className="mb-0.5 block font-semibold text-ink">No investigation running</b>
+                Start a chaos drill, then press Investigate. The Commander triages all 4 services in Code Mode and asks before any rollback.
               </p>
-              <Suggestions className="mt-2 flex-col items-stretch">
+              <Suggestions className="mt-2 w-full flex-col items-stretch">
                 {SUGGESTIONS.map((prompt) => (
                   <Suggestion
                     key={prompt}
                     suggestion={prompt}
                     disabled={resuming}
                     onClick={(text) => void submit(text)}
-                    className="h-auto justify-start whitespace-normal rounded-md border-line bg-transparent px-3 py-1.5 text-left text-[12px] font-normal text-ink-2 hover:border-line-strong hover:bg-transparent hover:text-ink dark:bg-transparent"
+                    className="h-auto w-full justify-start rounded-lg border-line-strong bg-panel px-3 py-1.5 text-left text-[12px] font-normal whitespace-normal text-ink-2 hover:border-info hover:bg-panel hover:text-info-t dark:bg-panel dark:hover:bg-panel"
                   />
                 ))}
               </Suggestions>
             </ConversationEmptyState>
           ) : (
-            agent.messages.map((message) => <MessageView key={message.id} message={message} respond={respond} disabled={resuming} />)
+            agent.messages.map((message) => (
+              <MessageView key={message.id} message={message} respond={respond} disabled={resuming} dockedId={docked?.interaction.interactionId} />
+            ))
           )}
           {busy && current.kind === "thinking" ? (
-            <Shimmer as="p" duration={1.4} className="font-mono text-[11px]">
-              thinking…
+            <Shimmer as="p" duration={1.4} className="font-mono text-[12px]">
+              Thinking
             </Shimmer>
           ) : null}
         </ConversationContent>
-        <ConversationScrollButton className="size-7 border-line bg-panel-2" />
+        <ConversationScrollButton className="size-7 border-line-strong bg-panel" />
       </Conversation>
 
       {agent.error || sendError ? (
-        <p className="border-t border-crit/30 bg-crit/5 px-4 py-2 font-mono text-[11px] text-crit">
+        <p className="mt-2 mb-0 rounded-lg border border-crit bg-panel-2 px-3 py-2 font-mono text-[12px] text-crit-t" role="alert">
           {sendError ?? (agent.error instanceof Error ? agent.error.message : String(agent.error))}
         </p>
       ) : null}
 
       <form
-        className="border-t border-line p-3"
+        className="mt-2.5"
         onSubmit={(event) => {
           event.preventDefault();
           void submit(draft);
         }}
       >
-        <div className="flex items-end gap-2 rounded-lg border border-line bg-canvas px-2.5 py-2 focus-within:border-line-strong">
+        <div className="flex items-end gap-1.5 rounded-[9px] border border-line-strong bg-panel-2 py-1 pr-1 pl-2.5 focus-within:border-info">
           <Textarea
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
@@ -157,45 +173,77 @@ export function CommanderStream({
             disabled={resuming}
             rows={1}
             aria-label="Message the Commander"
-            placeholder={resuming ? "Reattaching to session…" : busy ? "Steer the Commander…" : "Ask the Commander…"}
-            className="max-h-32 min-h-[22px] flex-1 resize-none rounded-none border-0 bg-transparent p-0 text-[13px] text-ink shadow-none placeholder:text-ink-3 focus-visible:ring-0 dark:bg-transparent md:text-[13px]"
+            placeholder={resuming ? "Reattaching to the session" : busy ? "Steer the running triage" : "Ask the Commander or steer the triage"}
+            className="max-h-32 min-h-[28px] flex-1 resize-none rounded-none border-0 bg-transparent px-0 py-1 text-[12.5px] text-ink shadow-none placeholder:text-ink-3 focus-visible:ring-0 dark:bg-transparent md:text-[12.5px]"
           />
-          <Button
-            type="submit"
-            size="icon-xs"
-            disabled={resuming || draft.trim().length === 0}
-            className="size-7 shrink-0 bg-ink text-canvas hover:bg-ink/90 disabled:opacity-30"
-          >
-            <Send className="size-3.5" />
-            <span className="sr-only">Send</span>
-          </Button>
+          <button type="submit" className="wd-icon-btn size-7 flex-none" disabled={resuming || draft.trim().length === 0} aria-label="Send message">
+            <Send className="size-3.5" aria-hidden />
+          </button>
         </div>
-        <p className="mt-1.5 px-0.5 font-mono text-[10px] text-ink-3">
-          {busy ? "A message now steers the running turn." : "Enter to send · Shift+Enter for a newline"}
-          {agent.session?.sessionId ? <span className="float-right">session {agent.session.sessionId.slice(0, 12)}</span> : null}
+        <p className="mt-1 mb-0 flex justify-between gap-2 px-0.5 font-mono text-[11px] text-ink-3">
+          <span>{busy ? "A message now steers the running turn." : "Enter to send, Shift+Enter for a new line"}</span>
+          {agent.session?.sessionId ? <span className="truncate">session {agent.session.sessionId.slice(0, 12)}</span> : null}
         </p>
       </form>
+
+      <div className="mt-3">
+        {docked ? (
+          <ApprovalCard
+            interaction={docked.interaction}
+            callName={docked.callName}
+            callInput={docked.callInput}
+            callState={docked.callState}
+            respond={respond}
+            onNote={sendNote}
+            disabled={resuming}
+          />
+        ) : (
+          <IdleInterlock />
+        )}
+      </div>
     </section>
   );
 }
 
+interface Decision {
+  readonly interaction: Interaction;
+  readonly callName?: string;
+  readonly callInput?: unknown;
+  readonly callState?: EveToolPart["state"];
+}
+
+/** The newest operator decision in the session: an open one if any, else the last settled one. */
+function latestDecision(messages: readonly EveMessage[]): Decision | undefined {
+  const all: Decision[] = [];
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type === "tool" && part.interaction) {
+        all.push({ interaction: part.interaction, callName: part.name, callInput: part.input, callState: part.state });
+      } else if (part.type === "interaction" && part.request.kind !== "sign-in") {
+        all.push({ interaction: part });
+      }
+    }
+  }
+  return [...all].reverse().find((decision) => decision.interaction.status !== "settled") ?? all[all.length - 1];
+}
+
 function describeActivity(current: ReturnType<typeof activity>, status: UseEveAgentReturn["status"]): string {
-  if (status === "resuming") return "reattaching to session…";
+  if (status === "resuming") return "Reattaching to the session";
   switch (current.kind) {
     case "idle":
-      return status === "busy" ? "dispatching…" : "standing by";
+      return status === "busy" ? "Dispatching" : "Standing by";
     case "thinking":
-      return "reasoning…";
+      return "Reasoning";
     case "calling":
-      return `running ${current.names.join(", ")}`;
+      return `Running ${current.names.join(", ")}`;
     case "waiting-on-interaction":
-      return "waiting on operator decision";
+      return "Waiting for your approval";
     case "waiting-on-tasks":
-      return `waiting on ${current.tasks.length} task${current.tasks.length === 1 ? "" : "s"}`;
+      return `Waiting on ${current.tasks.length} task${current.tasks.length === 1 ? "" : "s"}`;
     case "compacting":
-      return "compacting context…";
+      return "Compacting context";
     default:
-      return "working…";
+      return "Working";
   }
 }
 
@@ -203,10 +251,12 @@ function MessageView({
   message,
   respond,
   disabled,
+  dockedId,
 }: {
   readonly message: EveMessage;
   readonly respond: RespondFn;
   readonly disabled: boolean;
+  readonly dockedId: string | undefined;
 }) {
   if (message.role === "user") {
     const text = message.parts.map((part) => (part.type === "text" ? part.text : "")).join("\n");
@@ -214,14 +264,14 @@ function MessageView({
       <Message from="user" className="max-w-[88%]">
         <MessageContent
           className={cn(
-            "rounded-lg rounded-br-sm border border-line-strong bg-panel-2 px-3 py-2 text-[12.5px] text-ink group-[.is-user]:bg-panel-2 group-[.is-user]:px-3 group-[.is-user]:py-2",
-            message.metadata?.status === "failed" && "border-crit/40",
+            "rounded-lg rounded-br-sm border border-line-strong bg-panel px-3 py-2 text-[12.5px] text-ink group-[.is-user]:bg-panel group-[.is-user]:px-3 group-[.is-user]:py-2",
+            message.metadata?.status === "failed" && "border-crit",
             message.metadata?.status === "submitted" && "opacity-70",
           )}
         >
-          <p className="font-mono text-[9.5px] uppercase tracking-wider text-ink-3">Operator</p>
+          <p className="text-[12px] text-ink-3">You</p>
           <p className="whitespace-pre-wrap">{text}</p>
-          {message.metadata?.status === "failed" ? <p className="text-[11px] text-crit">Failed to send.</p> : null}
+          {message.metadata?.status === "failed" ? <p className="text-[12px] text-crit-t">Failed to send.</p> : null}
         </MessageContent>
       </Message>
     );
@@ -231,7 +281,7 @@ function MessageView({
     <Message from="assistant" className="max-w-full">
       <MessageContent className="gap-2">
         {message.parts.map((part, index) => (
-          <PartView key={partKey(part, index)} part={part} respond={respond} disabled={disabled} />
+          <PartView key={partKey(part, index)} part={part} respond={respond} disabled={disabled} dockedId={dockedId} />
         ))}
       </MessageContent>
     </Message>
@@ -249,56 +299,72 @@ function PartView({
   part,
   respond,
   disabled,
+  dockedId,
 }: {
   readonly part: EveMessagePart;
   readonly respond: RespondFn;
   readonly disabled: boolean;
+  readonly dockedId: string | undefined;
 }) {
+  const inlineDecision = (interaction: Interaction, callName?: string, callInput?: unknown, callState?: EveToolPart["state"]) =>
+    interaction.interactionId === dockedId ? (
+      <DockPointer key={`dock-${interaction.interactionId}`} open={interaction.status !== "settled"} />
+    ) : (
+      <ApprovalCard interaction={interaction} callName={callName} callInput={callInput} callState={callState} respond={respond} disabled={disabled} />
+    );
   switch (part.type) {
     case "text":
       return <ReplyText text={part.text} streaming={part.state === "streaming"} />;
     case "reasoning":
       return (
-        <Reasoning isStreaming={part.state === "streaming"} defaultOpen={false} className="rounded-md border border-line/70 bg-panel-2/30 px-2.5 py-1.5">
-          <ReasoningTrigger className="font-mono text-[10.5px] uppercase tracking-wider text-ink-3 hover:text-ink-2 [&_svg]:size-3" />
-          <ReasoningContent className="mt-2 border-t border-line/70 pt-2 text-[12px] leading-relaxed text-ink-3">{part.text}</ReasoningContent>
+        <Reasoning isStreaming={part.state === "streaming"} defaultOpen={false} className="rounded-md border border-line bg-panel px-2.5 py-1.5">
+          <ReasoningTrigger className="text-[12px] text-ink-3 hover:text-ink-2 [&_svg]:size-3" />
+          <ReasoningContent className="mt-2 border-t border-line pt-2 text-[12px] leading-relaxed text-ink-2">{part.text}</ReasoningContent>
         </Reasoning>
       );
     case "tool":
       if (part.hidden || part.kind === "control") {
-        return part.interaction ? (
-          <ApprovalCard interaction={part.interaction} callName={part.name} callInput={part.input} respond={respond} disabled={disabled} />
-        ) : null;
+        return part.interaction ? inlineDecision(part.interaction, part.name, part.input, part.state) : null;
       }
       return (
         <div className="space-y-2">
           <ToolCall part={part} />
-          {part.interaction ? (
-            <ApprovalCard interaction={part.interaction} callName={part.name} callInput={part.input} respond={respond} disabled={disabled} />
-          ) : null}
+          {part.interaction ? inlineDecision(part.interaction, part.name, part.input, part.state) : null}
         </div>
       );
     case "interaction":
       if (part.request.kind === "sign-in") {
         const signIn = part.request.signIn;
         return (
-          <div className="rounded-lg border border-info/30 bg-info/5 px-3 py-2 text-[12px] text-ink-2">
+          <div className="rounded-lg border border-info bg-panel px-3 py-2 text-[12px] text-ink-2">
             <p>{signIn?.instructions ?? part.request.prompt}</p>
             {signIn?.userCode ? <code className="mt-1 block font-mono text-ink">{signIn.userCode}</code> : null}
             {signIn?.url && part.status === "open" ? (
-              <a href={signIn.url} target="_blank" rel="noreferrer" className="mt-1 inline-block text-info hover:underline">
+              <a href={signIn.url} target="_blank" rel="noreferrer" className="mt-1 inline-block text-info-t hover:underline">
                 Sign in to {signIn.displayName ?? signIn.name}
               </a>
             ) : null}
           </div>
         );
       }
-      return <ApprovalCard interaction={part} respond={respond} disabled={disabled} />;
+      return inlineDecision(part);
     case "file":
-      return <p className="font-mono text-[11px] text-ink-3">📎 {part.filename ?? part.mediaType}</p>;
+      return <p className="inline-flex items-center gap-1 font-mono text-[12px] text-ink-3">
+          <Paperclip className="size-3" aria-hidden /> {part.filename ?? part.mediaType}
+        </p>;
     default:
       return null;
   }
+}
+
+/** Where an inline decision lives once it is docked in the interlock below the composer. */
+function DockPointer({ open }: { readonly open: boolean }) {
+  return (
+    <p className={cn("m-0 inline-flex items-center gap-1.5 text-[12px]", open ? "font-semibold text-warn-t" : "text-ink-3")}>
+      <span className={cn("size-[7px] rounded-full bg-current", open && "animate-pulse-dot")} aria-hidden />
+      {open ? "Decision waiting in the rollback interlock below." : "Decision recorded in the rollback interlock below."}
+    </p>
+  );
 }
 
 /** A reply's text: Markdown through Streamdown, with any ```json-render fences rendered as live cards. */
@@ -320,8 +386,8 @@ function ReplyText({ text, streaming }: { readonly text: string; readonly stream
             return <GenUiRenderer key={index} spec={segment.spec} loading={streaming && last} />;
           case "invalid-spec":
             return (
-              <div key={index} className="space-y-1.5 rounded-md border border-warn/40 bg-warn/5 p-2">
-                <p className="flex items-center gap-1.5 font-mono text-[10.5px] text-warn">
+              <div key={index} className="space-y-1.5 rounded-md border border-warn bg-panel p-2">
+                <p className="flex items-center gap-1.5 font-mono text-[12px] text-warn-t">
                   <TriangleAlert className="size-3" /> json-render spec rejected: {segment.error}
                 </p>
                 <CodeBlock code={segment.raw} language="json" className="max-h-40 overflow-auto text-[11px]" />
@@ -343,7 +409,7 @@ function ToolCall({ part }: { readonly part: EveToolPart }) {
   const terminalOutput = codeMode && part.output !== undefined ? terminalTextOf(part.output) : undefined;
 
   return (
-    <Tool className="border-line bg-canvas/60">
+    <Tool className="border-line bg-panel">
       <ToolHeader
         type={`tool-${part.name}`}
         title={part.label || part.name}
@@ -358,10 +424,10 @@ function ToolCall({ part }: { readonly part: EveToolPart }) {
         badges={
           <>
             {codeMode ? (
-              <span className="rounded bg-violet/15 px-1 font-mono text-[9.5px] uppercase tracking-wider text-violet">code mode</span>
+              <span className="rounded bg-panel-2 px-1 font-mono text-[11px] text-violet">Code Mode</span>
             ) : null}
             {part.kind === "agent" ? (
-              <span className="rounded bg-violet/15 px-1 font-mono text-[9.5px] uppercase tracking-wider text-violet">subagent</span>
+              <span className="rounded bg-panel-2 px-1 font-mono text-[11px] text-violet">Subagent</span>
             ) : null}
           </>
         }
@@ -370,9 +436,9 @@ function ToolCall({ part }: { readonly part: EveToolPart }) {
         <ToolInput input={part.state === "streaming" ? part.inputText : part.input} isAnimating={part.state === "streaming"} />
         {terminalOutput !== undefined ? (
           <div className="space-y-1.5 p-2.5 pt-0">
-            <h4 className="font-mono text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Code Mode output</h4>
+            <h4 className="text-[12px] font-medium text-muted-foreground">Code Mode output</h4>
             <Terminal output={terminalOutput} isStreaming={live} />
-            {errorText ? <p className="font-mono text-[11px] text-crit">{errorText}</p> : null}
+            {errorText ? <p className="font-mono text-[12px] text-crit-t">{errorText}</p> : null}
           </div>
         ) : (
           <ToolOutput output={part.output} errorText={errorText} />

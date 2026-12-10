@@ -1,143 +1,148 @@
 "use client";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip";
-import { Flame, HeartPulse, LoaderCircle, Radar, Rocket, RotateCcw, Zap } from "lucide-react";
-import type { ReactNode } from "react";
-import type { ChaosAction } from "@/lib/contracts";
-import type { ChaosName } from "./use-telemetry";
-import { cn, formatClock } from "./util";
+import { Activity, Check, LoaderCircle, Radar, RotateCcw, Rocket, X, Zap } from "lucide-react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import type { ChaosAction, ClusterState } from "@/lib/contracts";
+import type { ChaosName, ChaosResult } from "./use-telemetry";
+import { formatClock } from "./util";
 
-const CHAOS_BUTTONS: ReadonlyArray<{
-  readonly action: ChaosAction;
+type KeyId = ChaosName | "check_now";
+
+interface KeyCap {
+  readonly id: KeyId;
+  readonly key: string;
   readonly label: string;
   readonly hint: string;
   readonly icon: ReactNode;
-  readonly tone: "crit" | "warn" | "ok" | "neutral";
-}> = [
-  {
-    action: { action: "deploy_bad_checkout" },
-    label: "Deploy bad checkout",
-    hint: "Ship a regressing checkout-api canary",
-    icon: <Rocket className="size-3.5" />,
-    tone: "crit",
-  },
-  {
-    action: { action: "inject_billing_5xx" },
-    label: "Inject billing 5xx",
-    hint: "Make billing-worker fail upstream calls",
-    icon: <Zap className="size-3.5" />,
-    tone: "warn",
-  },
-  {
-    action: { action: "emit_canary_healthy" },
-    label: "Emit healthy canary",
-    hint: "Send a clean canary signal (slo.recovered)",
-    icon: <HeartPulse className="size-3.5" />,
-    tone: "ok",
-  },
-  {
-    action: { action: "reset_cluster" },
-    label: "Reset cluster",
-    hint: "Restore every service to a clean baseline",
-    icon: <RotateCcw className="size-3.5" />,
-    tone: "neutral",
-  },
+  readonly tone: "crit" | "warn" | "ok" | "info";
+}
+
+const KEYS: readonly KeyCap[] = [
+  { id: "deploy_bad_checkout", key: "1", label: "Deploy bad checkout", hint: "Ship a regressing checkout-api canary", icon: <Rocket className="size-3" />, tone: "crit" },
+  { id: "inject_billing_5xx", key: "2", label: "Inject billing 5xx", hint: "Make billing-worker fail upstream calls", icon: <Zap className="size-3" />, tone: "warn" },
+  { id: "emit_canary_healthy", key: "3", label: "Emit healthy canary", hint: "Send a clean canary signal (slo.recovered)", icon: <Activity className="size-3" />, tone: "ok" },
+  { id: "reset_cluster", key: "4", label: "Reset cluster", hint: "Restore every service to a clean baseline", icon: <RotateCcw className="size-3" />, tone: "info" },
+  { id: "check_now", key: "C", label: "Check now", hint: "Refresh live telemetry for all 4 services now", icon: <Radar className="size-3" />, tone: "info" },
 ];
 
-const TONE: Record<(typeof CHAOS_BUTTONS)[number]["tone"], string> = {
-  crit: "hover:border-crit/50 hover:bg-crit/10 hover:text-crit",
-  warn: "hover:border-warn/50 hover:bg-warn/10 hover:text-warn",
-  ok: "hover:border-ok/50 hover:bg-ok/10 hover:text-ok",
-  neutral: "hover:border-line-strong hover:bg-panel-2 hover:text-ink",
-};
+/** Typing targets the shortcuts must never steal keys from. */
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
 
 export function ChaosStrip({
+  cluster,
   pending,
   result,
   onChaos,
-  onInvestigate,
-  investigating,
-  activeIncidentId,
+  onCheckNow,
 }: {
+  readonly cluster: ClusterState | undefined;
   readonly pending: ChaosName | undefined;
-  readonly result: { readonly action: ChaosName; readonly ok: boolean; readonly message: string; readonly at: number } | undefined;
+  readonly result: ChaosResult | undefined;
   readonly onChaos: (action: ChaosAction) => void;
-  readonly onInvestigate: () => void;
-  readonly investigating: boolean;
-  readonly activeIncidentId: string | undefined;
+  readonly onCheckNow: () => void;
 }) {
+  const [pressed, setPressed] = useState<KeyId | undefined>();
+  const pressTimer = useRef<number | undefined>(undefined);
+
+  const checkout = cluster?.services.find((service) => service.id === "checkout-api");
+  const billing = cluster?.services.find((service) => service.id === "billing-worker");
+  const badCanaryOn = checkout !== undefined && checkout.canaryWeightPct > 0 && checkout.status !== "healthy";
+  const billingOn = billing !== undefined && billing.status !== "healthy";
+
+  // Keep the latest handlers in a ref so the keydown listener is bound once.
+  const fire = useRef<(id: KeyId) => void>(() => {});
+  fire.current = (id: KeyId) => {
+    setPressed(id);
+    window.clearTimeout(pressTimer.current);
+    pressTimer.current = window.setTimeout(() => setPressed(undefined), 160);
+    if (id === "check_now") {
+      onCheckNow();
+      return;
+    }
+    if (pending !== undefined) return;
+    onChaos({ action: id });
+  };
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+      if (isTypingTarget(event.target)) return;
+      const cap = KEYS.find((key) => key.key.toLowerCase() === event.key.toLowerCase());
+      if (!cap) return;
+      event.preventDefault();
+      fire.current(cap.id);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      window.clearTimeout(pressTimer.current);
+    };
+  }, []);
+
   return (
-    <section
-      aria-label="Chaos controls"
-      className="relative overflow-hidden rounded-xl border border-line bg-panel"
-    >
-      <div className="flex flex-wrap items-center gap-3 px-4 py-3">
-        <div className="flex items-center gap-2 pr-1">
-          <Flame className="size-4 text-ink-3" aria-hidden />
-          <p className="font-mono text-[10.5px] uppercase tracking-[0.18em] text-ink-3">Chaos drill</p>
-        </div>
-
-        <div className="flex flex-wrap gap-1.5" data-agent-confirm="Injects a fault into, or resets, the live cluster">
-          {CHAOS_BUTTONS.map((button) => {
-            const busy = pending === button.action.action;
-            return (
-              <Tooltip key={button.action.action} delay={400}>
-                <TooltipTrigger
-                  type="button"
-                  disabled={pending !== undefined}
-                  onClick={() => onChaos(button.action)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md border border-line bg-panel-2 px-2.5 py-1.5 text-[12px] font-medium text-ink-2 transition",
-                    "disabled:cursor-not-allowed disabled:opacity-50",
-                    TONE[button.tone],
-                  )}
-                >
-                  {busy ? <LoaderCircle className="size-3.5 animate-spin" /> : button.icon}
-                  {button.label}
-                </TooltipTrigger>
-                <TooltipContent side="bottom" sideOffset={6} className="ward-tooltip">
-                  {button.hint}
-                </TooltipContent>
-              </Tooltip>
-            );
-          })}
-        </div>
-
-        <div className="ml-auto flex items-center gap-3">
-          {result ? (
-            <p
-              role="status"
-              className={cn("max-w-[340px] truncate font-mono text-[11px]", result.ok ? "text-ink-3" : "text-crit")}
-              title={result.message}
-            >
-              <span className="text-ink-3">{formatClock(new Date(result.at).toISOString())}</span>{" "}
-              {result.ok ? "✓" : "✕"} {result.message}
-            </p>
-          ) : null}
-          <Tooltip delay={400}>
-            <TooltipTrigger
-              type="button"
-              onClick={onInvestigate}
-              disabled={investigating}
-              className={cn(
-                "group relative inline-flex items-center gap-2 overflow-hidden rounded-md bg-ink px-3.5 py-1.5 text-[12.5px] font-semibold text-canvas shadow-[0_0_0_1px_rgb(255_255_255/0.1),0_8px_24px_-8px_rgb(82_168_255/0.6)] transition",
-                "hover:bg-white disabled:cursor-not-allowed disabled:opacity-60",
-              )}
-            >
-              {investigating ? <LoaderCircle className="size-4 animate-spin" /> : <Radar className="size-4" />}
-              {investigating ? "Commander investigating…" : "Investigate active incident"}
-              {activeIncidentId && !investigating ? (
-                <span className="rounded bg-canvas/10 px-1 font-mono text-[10px]">{activeIncidentId}</span>
-              ) : null}
-            </TooltipTrigger>
-            <TooltipContent side="bottom" sideOffset={6} className="ward-tooltip">
-              Triage all four services in Code Mode; rollbacks wait for your approval
-            </TooltipContent>
-          </Tooltip>
-        </div>
+    <section className="wd-panel relative mb-3 overflow-hidden" aria-labelledby="h-drills">
+      <div className="wd-hd">
+        <h2 id="h-drills" className="wd-h2">
+          Chaos drills
+        </h2>
+        {result ? (
+          <p
+            role="status"
+            className="m-0 inline-flex max-w-full min-w-0 items-center gap-1.5 truncate font-mono text-[12px] text-ink-3"
+            title={result.message}
+          >
+            <span className="font-medium text-ink-2">{formatClock(new Date(result.at).toISOString())}</span>
+            {result.ok ? <Check className="size-3 flex-none text-ok-t" aria-hidden /> : <X className="size-3 flex-none text-crit-t" aria-hidden />}
+            <span className={result.ok ? "truncate" : "truncate text-crit-t"}>
+              <span className="sr-only">{result.ok ? "Done: " : "Failed: "}</span>
+              {result.message}
+            </span>
+          </p>
+        ) : (
+          <p className="wd-sub">Press 1 to 4 to drill, C to check now.</p>
+        )}
       </div>
+
+      <div className="wd-keys" data-agent-confirm="Injects a fault into, or resets, the live cluster">
+        {KEYS.map((cap) => {
+          const isChaos = cap.id !== "check_now";
+          const busy = pending === cap.id;
+          const on = cap.id === "deploy_bad_checkout" ? badCanaryOn : cap.id === "inject_billing_5xx" ? billingOn : false;
+          const toggles = cap.id === "deploy_bad_checkout" || cap.id === "inject_billing_5xx";
+          return (
+            <Tooltip key={cap.id} delay={400}>
+              <TooltipTrigger
+                type="button"
+                className="wd-key"
+                data-tone={cap.tone}
+                data-on={String(on)}
+                data-pressed={String(pressed === cap.id)}
+                aria-pressed={toggles ? on : undefined}
+                aria-keyshortcuts={cap.key}
+                disabled={isChaos && pending !== undefined}
+                onClick={() => fire.current(cap.id)}
+              >
+                <kbd>{cap.key}</kbd>
+                <span className="wd-key-ic" aria-hidden>
+                  {busy ? <LoaderCircle className="size-3 animate-spin" /> : cap.icon}
+                </span>
+                <span className="wd-key-label">{cap.label}</span>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6} className="ward-tooltip">
+                {cap.hint}
+              </TooltipContent>
+            </Tooltip>
+          );
+        })}
+      </div>
+
       {pending ? (
-        <div className="absolute inset-x-0 bottom-0 h-px overflow-hidden">
+        <div className="absolute inset-x-0 bottom-0 h-px overflow-hidden" aria-hidden>
           <div className="h-full w-1/3 animate-sweep bg-gradient-to-r from-transparent via-info to-transparent" />
         </div>
       ) : null}

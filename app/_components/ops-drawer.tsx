@@ -1,44 +1,49 @@
 "use client";
 
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible";
 import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer";
-import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
-import { ArrowRight, Bell, Cloud, ExternalLink, FileText, HardDrive, LayoutDashboard, Radar, Radio, RefreshCw, Siren, X } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
-import { Button } from "@/components/ui/button";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
+import { Bell, ChevronRight, Cloud, ExternalLink, FileText, HardDrive, Radar, RefreshCw, Siren, X } from "lucide-react";
+import { type ReactNode, useMemo, useState } from "react";
 import type {
   ClusterState,
   IncidentRecord,
   IncidentsResponse,
   PostmortemRecord,
   PostmortemsResponse,
+  StorageBackend,
   SubscriptionSummary,
 } from "@/lib/contracts";
 import { buildIncidentBriefingSpec } from "../_lib/gen-ui";
 import { GenUiRenderer } from "./gen-ui-renderer";
-import type { Feed } from "./use-telemetry";
 import { Markdown } from "./markdown";
+import type { Feed } from "./use-telemetry";
 import { cn, formatRelative } from "./util";
 
-export type DrawerTab = "subscriptions" | "incidents" | "postmortems" | "briefing";
+export type InspectorTab = "briefing" | "incidents" | "postmortems" | "subscriptions";
+/** Kept for callers that still name it after the old side drawer. */
+export type DrawerTab = InspectorTab;
 
-const DRAWER_TABS: readonly DrawerTab[] = ["subscriptions", "incidents", "postmortems", "briefing"];
+const TABS: readonly InspectorTab[] = ["briefing", "incidents", "postmortems", "subscriptions"];
 
 const EVENT_COPY: Record<SubscriptionSummary["eventName"], { readonly label: string; readonly tone: string }> = {
-  "deploy.canary_update": { label: "Canary update", tone: "text-info" },
-  "alert.fired": { label: "Alert fired", tone: "text-crit" },
-  "slo.recovered": { label: "SLO recovered", tone: "text-ok" },
+  "deploy.canary_update": { label: "Canary update", tone: "text-info-t" },
+  "alert.fired": { label: "Alert fired", tone: "text-crit-t" },
+  "slo.recovered": { label: "SLO recovered", tone: "text-ok-t" },
 };
 
+function isInspectorTab(value: unknown): value is InspectorTab {
+  return typeof value === "string" && (TABS as readonly string[]).includes(value);
+}
+
 /**
- * The ops log: a right-side ui-sdk `Drawer` holding ui-sdk `Tabs` for listeners, incidents,
- * postmortems and the generative incident briefing. The drawer owns focus, Escape, outside
- * presses and swipe-to-close; Escape inside an open postmortem steps back to the list first.
+ * The ops inspector: ui-sdk `Tabs` for the json-render briefing, incidents, postmortems and the
+ * Commander's listeners. A postmortem opens in full in a ui-sdk `Drawer`, which owns focus,
+ * Escape and outside presses.
  */
-export function OpsDrawer({
-  open,
+export function OpsInspector({
   tab,
   onTab,
-  onClose,
   cluster,
   subscriptions,
   incidents,
@@ -48,10 +53,8 @@ export function OpsDrawer({
   investigating,
   currentSessionId,
 }: {
-  readonly open: boolean;
-  readonly tab: DrawerTab;
-  readonly onTab: (tab: DrawerTab) => void;
-  readonly onClose: () => void;
+  readonly tab: InspectorTab;
+  readonly onTab: (tab: InspectorTab) => void;
   readonly cluster: ClusterState | undefined;
   readonly subscriptions: readonly SubscriptionSummary[];
   readonly incidents: Feed<IncidentsResponse>;
@@ -61,139 +64,69 @@ export function OpsDrawer({
   readonly investigating: boolean;
   readonly currentSessionId: string | undefined;
 }) {
-  const [selected, setSelected] = useState<PostmortemRecord | undefined>();
+  const [reading, setReading] = useState<PostmortemRecord | undefined>();
 
   const incidentList = incidents.data?.incidents ?? [];
   const postmortemList = postmortems.data?.postmortems ?? [];
   const openIncidents = incidentList.filter((incident) => incident.status !== "resolved").length;
   const activeSubs = subscriptions.filter((sub) => sub.active).length;
-  const postmortemIncidentIds = useMemo(() => new Set(postmortemList.map((pm) => pm.incidentId)), [postmortemList]);
+  const postmortemByIncident = useMemo(() => new Map(postmortemList.map((pm) => [pm.incidentId, pm])), [postmortemList]);
 
   return (
-    <Drawer
-      side="right"
-      open={open}
-      onOpenChange={(next, details) => {
-        if (next) return;
-        if (details.reason === "escape-key" && selected) {
-          details.cancel();
-          setSelected(undefined);
-          return;
-        }
-        onClose();
-      }}
-    >
-      <DrawerBackdrop className="bg-black/50 backdrop-blur-[2px]" />
-      <DrawerContent
-        initialFocus="content"
-        className="flex h-full w-full max-w-[560px] flex-col border-l border-line bg-panel text-ink outline-none"
+    <section className="wd-panel min-w-0 @container" aria-label="Ops inspector">
+      <Tabs
+        value={tab}
+        onValueChange={(next) => {
+          if (isInspectorTab(next)) onTab(next);
+        }}
       >
-        <header className="flex items-center gap-2 border-b border-line px-4 py-3">
-          <DrawerTitle className="font-mono text-[10.5px] font-normal uppercase tracking-[0.18em] text-ink-3">Ops log</DrawerTitle>
-          <DrawerDescription className="sr-only">Commander listeners, incidents, postmortems and the live incident briefing.</DrawerDescription>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            onClick={onRefresh}
-            title="Refresh incidents, postmortems, and subscriptions"
-            className="ml-auto text-ink-3 hover:bg-panel-2 hover:text-ink"
-          >
-            <RefreshCw className="size-3.5" />
-            <span className="sr-only">Refresh</span>
-          </Button>
-          <DrawerClose
-            title="Close (Esc)"
-            aria-label="Close ops log"
-            className="grid size-7 place-items-center rounded-md text-ink-3 hover:bg-panel-2 hover:text-ink"
-          >
-            <X className="size-4" />
-          </DrawerClose>
-        </header>
-
-        <Tabs
-          value={tab}
-          onValueChange={(next) => {
-            if (next === null || !isDrawerTab(next)) return;
-            if (next === "postmortems") setSelected(undefined);
-            onTab(next);
-          }}
-          className="flex min-h-0 flex-1 flex-col"
-        >
-          <TabsList aria-label="Ops log sections" className="relative flex gap-1 overflow-x-auto border-b border-line px-3 pt-2">
-            <TabButton value="subscriptions" icon={<Radio className="size-3.5" />} label="Subscriptions" count={activeSubs} />
-            <TabButton value="incidents" icon={<Siren className="size-3.5" />} label="Incidents" count={openIncidents} alert={openIncidents > 0} />
-            <TabButton value="postmortems" icon={<FileText className="size-3.5" />} label="Postmortems" count={postmortemList.length} />
-            <TabButton value="briefing" icon={<LayoutDashboard className="size-3.5" />} label="Generative Briefing" />
-            <TabsIndicator className="absolute bottom-0 left-(--active-tab-left) h-0.5 w-(--active-tab-width) hidden bg-ink transition-[left,width] duration-200 data-visible:block" />
+        <div className="flex items-start gap-2">
+          <TabsList aria-label="Ops inspector" className="wd-tabs min-w-0 flex-1">
+            <TabsTab value="briefing" className="wd-tab">
+              Briefing
+            </TabsTab>
+            <TabsTab value="incidents" className="wd-tab">
+              Incidents
+              <span className="wd-count" data-alert={openIncidents > 0}>
+                {openIncidents}
+                <span className="sr-only"> open</span>
+              </span>
+            </TabsTab>
+            <TabsTab value="postmortems" className="wd-tab">
+              Postmortems <span className="wd-count">{postmortemList.length}</span>
+            </TabsTab>
+            <TabsTab value="subscriptions" className="wd-tab">
+              Subscriptions <span className="wd-count">{activeSubs}</span>
+            </TabsTab>
           </TabsList>
+          <button type="button" className="wd-icon-btn mt-[3px] flex-none" onClick={onRefresh} aria-label="Refresh incidents, postmortems and subscriptions">
+            <RefreshCw className="size-3.5" aria-hidden />
+          </button>
+        </div>
 
-          <TabsPanel value="subscriptions" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
-            <SubscriptionsPanel subscriptions={subscriptions} />
-          </TabsPanel>
-          <TabsPanel value="incidents" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
-            <IncidentsPanel
-              feed={incidents}
-              onInvestigate={onInvestigateIncident}
-              investigating={investigating}
-              currentSessionId={currentSessionId}
-              onShowPostmortem={(incidentId) => {
-                const match = postmortemList.find((pm) => pm.incidentId === incidentId);
-                if (match) {
-                  setSelected(match);
-                  onTab("postmortems");
-                }
-              }}
-              postmortemIncidentIds={postmortemIncidentIds}
-            />
-          </TabsPanel>
-          <TabsPanel value="postmortems" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
-            {selected ? (
-              <PostmortemView postmortem={selected} onBack={() => setSelected(undefined)} />
-            ) : (
-              <PostmortemList feed={postmortems} onSelect={setSelected} />
-            )}
-          </TabsPanel>
-          <TabsPanel value="briefing" className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
-            <BriefingPanel cluster={cluster} incidents={incidentList} />
-          </TabsPanel>
-        </Tabs>
-      </DrawerContent>
-    </Drawer>
-  );
-}
+        <TabsPanel value="briefing" className="min-h-[170px] min-w-0 outline-none">
+          <BriefingPanel cluster={cluster} incidents={incidentList} />
+        </TabsPanel>
+        <TabsPanel value="incidents" className="min-h-[170px] outline-none">
+          <IncidentsPanel
+            feed={incidents}
+            onInvestigate={onInvestigateIncident}
+            investigating={investigating}
+            currentSessionId={currentSessionId}
+            postmortemByIncident={postmortemByIncident}
+            onReadPostmortem={setReading}
+          />
+        </TabsPanel>
+        <TabsPanel value="postmortems" className="min-h-[170px] outline-none">
+          <PostmortemList feed={postmortems} onRead={setReading} />
+        </TabsPanel>
+        <TabsPanel value="subscriptions" className="min-h-[170px] outline-none">
+          <SubscriptionsPanel subscriptions={subscriptions} />
+        </TabsPanel>
+      </Tabs>
 
-function isDrawerTab(value: string): value is DrawerTab {
-  return (DRAWER_TABS as readonly string[]).includes(value);
-}
-
-function TabButton({
-  value,
-  icon,
-  label,
-  count,
-  alert = false,
-}: {
-  readonly value: DrawerTab;
-  readonly icon: ReactNode;
-  readonly label: string;
-  readonly count?: number;
-  readonly alert?: boolean;
-}) {
-  return (
-    <TabsTab
-      value={value}
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 pb-2 pt-1 text-[12.5px] text-ink-3 transition outline-none",
-        "hover:text-ink-2 data-selected:text-ink focus-visible:text-ink",
-      )}
-    >
-      {icon}
-      {label}
-      {count !== undefined ? (
-        <span className={cn("rounded px-1 font-mono text-[10px] tabular", alert ? "bg-crit/15 text-crit" : "bg-panel-2 text-ink-3")}>{count}</span>
-      ) : null}
-    </TabsTab>
+      <PostmortemDrawer postmortem={reading} onClose={() => setReading(undefined)} />
+    </section>
   );
 }
 
@@ -207,11 +140,9 @@ export function BriefingPanel({
 }) {
   const spec = useMemo(() => buildIncidentBriefingSpec(cluster, incidents), [cluster, incidents]);
   return (
-    <div className="space-y-2">
-      <p className="font-mono text-[10.5px] text-ink-3">
-        Generated with json-render from live telemetry · every element Effect-Schema validated
-      </p>
-      <GenUiRenderer spec={spec} className="[&_[data-slot=card]]:border-line [&_[data-slot=card]]:bg-panel-2/40" />
+    <div className="min-w-0 space-y-2">
+      <p className="m-0 text-[12px] text-ink-3">Built with json-render from live telemetry. Every element is checked against the catalog.</p>
+      <GenUiRenderer spec={spec} className="[&_[data-slot=card]]:border-line [&_[data-slot=card]]:bg-panel-2" />
     </div>
   );
 }
@@ -222,26 +153,28 @@ function SubscriptionsPanel({ subscriptions }: { readonly subscriptions: readonl
       <Empty
         icon={<Bell className="size-4" />}
         title="No listeners yet"
-        body="When the Commander subscribes to deploy.canary_update, alert.fired, or slo.recovered, its listeners show up here."
+        body="When the Commander subscribes to deploy.canary_update, alert.fired or slo.recovered, its listeners show up here."
       />
     );
   }
   return (
-    <ul className="space-y-2">
+    <ul className="m-0 list-none p-0">
       {subscriptions.map((sub) => {
         const copy = EVENT_COPY[sub.eventName];
         return (
-          <li key={`${sub.eventName}-${sub.serviceId}`} className="rounded-lg border border-line bg-panel-2/40 px-3 py-2.5">
-            <div className="flex items-center gap-2">
-              <span className={cn("size-1.5 rounded-full", sub.active ? "animate-pulse-dot bg-ok" : "bg-ink-3")} />
-              <span className="font-mono text-[12px] text-ink">{sub.eventName}</span>
-              <span className={cn("text-[11px]", copy.tone)}>{copy.label}</span>
-              <span className="ml-auto rounded border border-line px-1.5 font-mono text-[10.5px] text-ink-2">{sub.serviceId}</span>
+          <li key={`${sub.eventName}-${sub.serviceId}`} className="flex items-center gap-2.5 border-t border-line py-2.5 first:border-t-0 first:pt-0.5">
+            <div className="min-w-0 flex-1">
+              <p className="m-0 font-mono text-[12px] font-medium">
+                {sub.eventName}
+                <span className={cn("ml-1.5 font-sans", copy.tone)}>{copy.label}</span>
+              </p>
+              <p className="mt-0.5 mb-0 font-mono text-[11.5px] text-ink-3">
+                {sub.serviceId}, {sub.active ? "listening" : "paused"} since {formatRelative(sub.subscribedAt)},{" "}
+                {sub.lastTriggeredAt ? `last fired ${formatRelative(sub.lastTriggeredAt)}` : "not fired yet"}
+              </p>
             </div>
-            <p className="mt-1 pl-3.5 text-[11px] text-ink-3">
-              {sub.active ? "Listening" : "Paused"} since {formatRelative(sub.subscribedAt)}
-              {sub.lastTriggeredAt ? ` · last fired ${formatRelative(sub.lastTriggeredAt)}` : " · not fired yet"}
-            </p>
+            {/* Read-only indicator: the Commander owns its listeners. */}
+            <span className="wd-switch" data-on={sub.active} role="img" aria-label={sub.active ? "Listening" : "Paused"} />
           </li>
         );
       })}
@@ -249,14 +182,10 @@ function SubscriptionsPanel({ subscriptions }: { readonly subscriptions: readonl
   );
 }
 
-const SEVERITY_TONE: Record<IncidentRecord["severity"], string> = {
-  sev1: "border-crit/40 bg-crit/10 text-crit",
-  sev2: "border-warn/40 bg-warn/10 text-warn",
-};
-const INCIDENT_STATUS_TONE: Record<IncidentRecord["status"], string> = {
-  open: "text-crit",
-  mitigating: "text-warn",
-  resolved: "text-ok",
+const STATUS_TONE: Record<IncidentRecord["status"], string> = {
+  open: "text-crit-t",
+  mitigating: "text-warn-t",
+  resolved: "text-ok-t",
 };
 
 function IncidentsPanel({
@@ -264,15 +193,15 @@ function IncidentsPanel({
   onInvestigate,
   investigating,
   currentSessionId,
-  onShowPostmortem,
-  postmortemIncidentIds,
+  postmortemByIncident,
+  onReadPostmortem,
 }: {
   readonly feed: Feed<IncidentsResponse>;
   readonly onInvestigate: (incident: IncidentRecord) => void;
   readonly investigating: boolean;
   readonly currentSessionId: string | undefined;
-  readonly onShowPostmortem: (incidentId: string) => void;
-  readonly postmortemIncidentIds: ReadonlySet<string>;
+  readonly postmortemByIncident: ReadonlyMap<string, PostmortemRecord>;
+  readonly onReadPostmortem: (postmortem: PostmortemRecord) => void;
 }) {
   const list = feed.data?.incidents ?? [];
   if (feed.error && !feed.data) return <FeedError error={feed.error} />;
@@ -281,54 +210,52 @@ function IncidentsPanel({
     return <Empty icon={<Siren className="size-4" />} title="No incidents" body="Run a chaos drill to open one. Diagnosed incidents land here." />;
   }
   return (
-    <div className="space-y-2">
+    <div>
       <BackendNote backend={feed.data?.storageBackend} />
-      <ul className="space-y-2">
-        {list.map((incident) => (
-          <li key={incident.incidentId} className="rounded-lg border border-line bg-panel-2/40 px-3 py-2.5">
-            <div className="flex items-center gap-2">
-              <span className={cn("rounded border px-1 font-mono text-[10px] uppercase", SEVERITY_TONE[incident.severity])}>{incident.severity}</span>
-              <span className="font-mono text-[11px] text-ink-3">{incident.incidentId}</span>
-              {incident.isSample ? <span className="rounded bg-panel-2 px-1 text-[10px] text-ink-3">sample</span> : null}
-              <span className={cn("ml-auto text-[11px] font-medium capitalize", INCIDENT_STATUS_TONE[incident.status])}>{incident.status}</span>
-            </div>
-            <p className="mt-1.5 text-[13px] font-medium text-ink">{incident.title}</p>
-            <p className="mt-1 text-[12px] leading-relaxed text-ink-2">{incident.blastRadiusSummary}</p>
-            <p className="mt-1.5 font-mono text-[10.5px] text-ink-3">
-              {incident.serviceId}
-              {incident.suspectedVersion ? ` · suspect ${incident.suspectedVersion}` : ""} · diagnosed {formatRelative(incident.diagnosedAt)}
-              {incident.resolvedAt ? ` · resolved ${formatRelative(incident.resolvedAt)}` : ""}
-            </p>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {incident.status !== "resolved" ? (
-                <SmallButton onClick={() => onInvestigate(incident)} disabled={investigating} icon={<Radar className="size-3" />}>
-                  Investigate
-                </SmallButton>
-              ) : null}
-              {incident.sessionId && incident.sessionId !== currentSessionId ? (
-                <SmallButton
-                  icon={<ExternalLink className="size-3" />}
-                  onClick={() => {
-                    window.location.assign(`/?s=${encodeURIComponent(incident.sessionId!)}`);
-                  }}
-                >
-                  Open Commander session
-                </SmallButton>
-              ) : null}
-              {postmortemIncidentIds.has(incident.incidentId) ? (
-                <SmallButton icon={<FileText className="size-3" />} onClick={() => onShowPostmortem(incident.incidentId)}>
-                  Postmortem
-                </SmallButton>
-              ) : null}
-            </div>
-          </li>
-        ))}
+      <ul className="m-0 list-none p-0">
+        {list.map((incident) => {
+          const postmortem = postmortemByIncident.get(incident.incidentId);
+          return (
+            <li key={incident.incidentId} className="border-t border-line py-2.5 first:border-t-0 first:pt-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={cn("wd-chip", incident.severity === "sev1" ? "text-crit-t" : "text-warn-t")}>{incident.severity}</span>
+                <span className="font-mono text-[12px] font-medium text-ink-3">{incident.incidentId}</span>
+                {incident.isSample ? <span className="wd-chip text-ink-3">sample</span> : null}
+                <span className={cn("ml-auto text-[12px] font-semibold capitalize", STATUS_TONE[incident.status])}>{incident.status}</span>
+              </div>
+              <p className="mt-1.5 mb-0.5 text-[13px] font-semibold">{incident.title}</p>
+              <p className="m-0 text-[12px] leading-relaxed text-ink-2">{incident.blastRadiusSummary}</p>
+              <p className="mt-1 mb-0 font-mono text-[11.5px] text-ink-3">
+                {incident.serviceId}
+                {incident.suspectedVersion ? `, suspect ${incident.suspectedVersion}` : ""}, diagnosed {formatRelative(incident.diagnosedAt)}
+                {incident.resolvedAt ? `, resolved ${formatRelative(incident.resolvedAt)}` : ""}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {incident.status !== "resolved" ? (
+                  <button type="button" className="wd-btn-s" onClick={() => onInvestigate(incident)} disabled={investigating}>
+                    <Radar className="size-3" aria-hidden /> Investigate
+                  </button>
+                ) : null}
+                {incident.sessionId && incident.sessionId !== currentSessionId ? (
+                  <a className="wd-btn-s" href={`/?s=${encodeURIComponent(incident.sessionId)}`}>
+                    <ExternalLink className="size-3" aria-hidden /> Open Commander session
+                  </a>
+                ) : null}
+                {postmortem ? (
+                  <button type="button" className="wd-btn-s" onClick={() => onReadPostmortem(postmortem)}>
+                    <FileText className="size-3" aria-hidden /> Read postmortem
+                  </button>
+                ) : null}
+              </div>
+            </li>
+          );
+        })}
       </ul>
     </div>
   );
 }
 
-function PostmortemList({ feed, onSelect }: { readonly feed: Feed<PostmortemsResponse>; readonly onSelect: (pm: PostmortemRecord) => void }) {
+function PostmortemList({ feed, onRead }: { readonly feed: Feed<PostmortemsResponse>; readonly onRead: (pm: PostmortemRecord) => void }) {
   const list = feed.data?.postmortems ?? [];
   if (feed.error && !feed.data) return <FeedError error={feed.error} />;
   if (feed.loading && !feed.data) return <Loading />;
@@ -342,29 +269,40 @@ function PostmortemList({ feed, onSelect }: { readonly feed: Feed<PostmortemsRes
     );
   }
   return (
-    <div className="space-y-2">
+    <div>
       <BackendNote backend={feed.data?.storageBackend} />
-      <ul className="space-y-2">
+      <ul className="m-0 list-none p-0">
         {list.map((pm) => (
-          <li key={pm.postmortemId}>
-            <button
-              type="button"
-              onClick={() => onSelect(pm)}
-              className="group w-full rounded-lg border border-line bg-panel-2/40 px-3 py-2.5 text-left transition hover:border-line-strong hover:bg-panel-2"
-            >
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-[11px] text-ink-3">{pm.incidentId}</span>
-                <span className="rounded border border-line px-1 font-mono text-[10px] text-ink-2">{pm.serviceId}</span>
-                <span className="ml-auto text-[11px] text-ink-3">{formatRelative(pm.createdAt)}</span>
-              </div>
-              <p className="mt-1.5 flex items-center gap-1 text-[13px] font-medium text-ink">
-                {pm.title}
-                <ArrowRight className="size-3.5 text-ink-3 transition group-hover:translate-x-0.5 group-hover:text-ink" />
-              </p>
-              <p className="mt-1 line-clamp-2 text-[12px] text-ink-2">{pm.rootCause}</p>
-              <p className="mt-1.5 font-mono text-[10.5px] text-ink-3">
-                rolled back <span className="text-crit">{pm.rolledBackFrom}</span> → <span className="text-ok">{pm.rolledBackTo}</span>
-              </p>
+          <li key={pm.postmortemId} className="border-t border-line py-2.5 first:border-t-0 first:pt-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[12px] font-medium text-ink-3">{pm.incidentId}</span>
+              <span className="wd-chip text-ink-3">{pm.serviceId}</span>
+              <span className="ml-auto text-[12px] text-ink-3">{formatRelative(pm.createdAt)}</span>
+            </div>
+            <p className="mt-1.5 mb-0.5 text-[13px] font-semibold">{pm.title}</p>
+            <p className="m-0 font-mono text-[11.5px] text-ink-3">
+              Rolled back <span className="text-crit-t">{pm.rolledBackFrom}</span> to <span className="text-ok-t">{pm.rolledBackTo}</span>
+            </p>
+            <Collapsible className="mt-1.5">
+              <CollapsibleTrigger className="group/pm inline-flex items-center gap-1 text-[12px] text-info-t">
+                <ChevronRight className="size-3 transition group-data-open/pm:rotate-90" aria-hidden />
+                Root cause and mitigation
+              </CollapsibleTrigger>
+              <CollapsiblePanel className="ward-collapsible">
+                <div className="mt-1.5 rounded-lg bg-panel-2 px-2.5 py-2 text-[12px] leading-relaxed text-ink-2">
+                  <p className="m-0">{pm.rootCause}</p>
+                  {pm.mitigationSteps.length > 0 ? (
+                    <ol className="mt-1 mb-0 list-decimal pl-5">
+                      {pm.mitigationSteps.map((step, index) => (
+                        <li key={index}>{step}</li>
+                      ))}
+                    </ol>
+                  ) : null}
+                </div>
+              </CollapsiblePanel>
+            </Collapsible>
+            <button type="button" className="wd-btn-s mt-2" onClick={() => onRead(pm)}>
+              <FileText className="size-3" aria-hidden /> Read postmortem
             </button>
           </li>
         ))}
@@ -373,82 +311,74 @@ function PostmortemList({ feed, onSelect }: { readonly feed: Feed<PostmortemsRes
   );
 }
 
-function PostmortemView({ postmortem, onBack }: { readonly postmortem: PostmortemRecord; readonly onBack: () => void }) {
+/** The full postmortem, rendered with Streamdown in a ui-sdk Drawer. */
+function PostmortemDrawer({ postmortem, onClose }: { readonly postmortem: PostmortemRecord | undefined; readonly onClose: () => void }) {
   return (
-    <article className="space-y-3">
-      <button type="button" onClick={onBack} className="text-[12px] text-ink-3 hover:text-ink">
-        ← All postmortems
-      </button>
-      <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-ink-3">
-        <span>{postmortem.postmortemId}</span>
-        <span>·</span>
-        <span>{postmortem.incidentId}</span>
-        <span>·</span>
-        <span className="inline-flex items-center gap-1">
-          {postmortem.storageBackend === "vercel-blob" ? <Cloud className="size-3" /> : <HardDrive className="size-3" />}
-          {postmortem.storageBackend === "vercel-blob" ? "Vercel Blob" : "Local"}
-        </span>
-      </div>
-      <div className="rounded-lg border border-line bg-canvas p-4 text-[13px]">
-        <Markdown source={postmortem.markdown} />
-      </div>
-    </article>
+    <Drawer
+      side="right"
+      open={postmortem !== undefined}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <DrawerBackdrop className="bg-black/50 backdrop-blur-[2px]" />
+      <DrawerContent initialFocus="content" className="flex h-full w-full max-w-[600px] flex-col border-l border-line bg-panel text-ink outline-none">
+        {postmortem ? (
+          <>
+            <header className="flex items-start gap-2 border-b border-line px-4 py-3">
+              <div className="min-w-0 flex-1">
+                <DrawerTitle className="m-0 text-[15px] font-semibold">{postmortem.title}</DrawerTitle>
+                <DrawerDescription className="mt-0.5 mb-0 flex flex-wrap items-center gap-1.5 font-mono text-[11.5px] text-ink-3">
+                  {postmortem.postmortemId}, {postmortem.incidentId},
+                  {postmortem.storageBackend === "vercel-blob" ? <Cloud className="size-3" aria-hidden /> : <HardDrive className="size-3" aria-hidden />}
+                  {postmortem.storageBackend === "vercel-blob" ? "Vercel Blob" : "Local storage"}
+                </DrawerDescription>
+              </div>
+              <DrawerClose aria-label="Close postmortem" className="wd-icon-btn flex-none">
+                <X className="size-4" aria-hidden />
+              </DrawerClose>
+            </header>
+            <div className="min-h-0 flex-1 overflow-y-auto p-4 text-[13px]">
+              <Markdown source={postmortem.markdown} />
+            </div>
+          </>
+        ) : null}
+      </DrawerContent>
+    </Drawer>
   );
 }
 
-function BackendNote({ backend }: { readonly backend: "vercel-blob" | "local" | undefined }) {
+function BackendNote({ backend }: { readonly backend: StorageBackend | undefined }) {
   if (!backend) return null;
   return (
-    <p className="flex items-center gap-1.5 font-mono text-[10.5px] text-ink-3">
-      {backend === "vercel-blob" ? <Cloud className="size-3" /> : <HardDrive className="size-3" />}
-      stored in {backend === "vercel-blob" ? "Vercel Blob" : "local storage"}
+    <p className="mt-0 mb-2 flex items-center gap-1.5 text-[12px] text-ink-3">
+      {backend === "vercel-blob" ? <Cloud className="size-3" aria-hidden /> : <HardDrive className="size-3" aria-hidden />}
+      Stored in {backend === "vercel-blob" ? "Vercel Blob" : "local storage"}
     </p>
-  );
-}
-
-function SmallButton({
-  children,
-  onClick,
-  icon,
-  disabled = false,
-}: {
-  readonly children: ReactNode;
-  readonly onClick: () => void;
-  readonly icon: ReactNode;
-  readonly disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className="inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2 py-1 text-[11px] text-ink-2 transition hover:border-line-strong hover:text-ink disabled:opacity-50"
-    >
-      {icon}
-      {children}
-    </button>
   );
 }
 
 function Empty({ icon, title, body }: { readonly icon: ReactNode; readonly title: string; readonly body: string }) {
   return (
-    <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line px-6 py-10 text-center">
-      <span className="grid size-8 place-items-center rounded-full bg-panel-2 text-ink-3">{icon}</span>
-      <p className="text-[13px] font-medium text-ink">{title}</p>
-      <p className="max-w-xs text-[12px] text-ink-3">{body}</p>
+    <div className="flex items-start gap-2.5 py-1.5">
+      <span className="grid size-7 flex-none place-items-center rounded-full bg-panel-2 text-ink-3">{icon}</span>
+      <p className="m-0 text-[12.5px] text-ink-3">
+        <b className="mb-0.5 block font-semibold text-ink">{title}</b>
+        {body}
+      </p>
     </div>
   );
 }
 
 function FeedError({ error }: { readonly error: string }) {
-  return <p className="rounded-lg border border-crit/30 bg-crit/5 p-3 font-mono text-[11.5px] text-crit">{error}</p>;
+  return <p className="m-0 rounded-lg border border-crit bg-panel-2 p-3 font-mono text-[12px] text-crit-t">{error}</p>;
 }
 
 function Loading() {
   return (
-    <div className="space-y-2">
+    <div className="space-y-2" aria-busy="true">
       {[0, 1, 2].map((index) => (
-        <div key={index} className="h-20 animate-pulse rounded-lg border border-line bg-panel-2/40" />
+        <div key={index} className="h-16 animate-pulse rounded-lg bg-panel-2" />
       ))}
     </div>
   );

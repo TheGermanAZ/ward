@@ -17,21 +17,21 @@ export const STATUS_TONE: Record<
 > = {
   healthy: {
     dot: "bg-ok",
-    text: "text-ok",
+    text: "text-ok-t",
     ring: "ring-ok/25",
     stroke: "var(--color-ok)",
     label: "Healthy",
   },
   degraded: {
     dot: "bg-warn",
-    text: "text-warn",
+    text: "text-warn-t",
     ring: "ring-warn/30",
     stroke: "var(--color-warn)",
     label: "Degraded",
   },
   critical: {
     dot: "bg-crit",
-    text: "text-crit",
+    text: "text-crit-t",
     ring: "ring-crit/40",
     stroke: "var(--color-crit)",
     label: "Critical",

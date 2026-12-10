@@ -39,7 +39,7 @@ export function GenUiRenderer({
 }) {
   const renderSpec = useMemo(() => toJsonRenderSpec(spec), [spec]);
   return (
-    <div className={cn("gen-ui text-foreground", className)} data-gen-ui>
+    <div className={cn("gen-ui min-w-0 max-w-full text-foreground [&_[data-slot=card]]:min-w-0 [&_[data-slot=card-content]]:min-w-0", className)} data-gen-ui>
       <GenUiBoundary>
         <JSONUIProvider registry={registry}>
           <Renderer spec={renderSpec} registry={registry} loading={loading} />
@@ -61,7 +61,7 @@ class GenUiBoundary extends Component<{ readonly children: ReactNode }, { readon
   override render() {
     if (this.state.error) {
       return (
-        <p className="rounded-md border border-crit/30 bg-crit/5 p-2 font-mono text-[11px] text-crit">
+        <p className="rounded-md border border-crit/30 bg-crit/5 p-2 font-mono text-[12px] text-crit-t">
           Could not render this card: {this.state.error}
         </p>
       );
