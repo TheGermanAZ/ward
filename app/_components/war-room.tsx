@@ -215,7 +215,7 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
       showCommanderFor(service.id);
       dispatch(
         `Triage ${service.id} (${service.name}). It is ${service.status}: error rate ${service.errorRatePct.toFixed(2)}%, p99 ${Math.round(service.p99LatencyMs)} ms, canary ${service.activeVersion} at ${service.canaryWeightPct}% over ${service.previousVersion}. ` +
-          `Use Code Mode to correlate its logs and recent deploy diff with the other services, and tell me whether this canary should be rolled back. Ask me before any rollback.`,
+          `Use Code Mode to correlate its logs and recent deploy diff with the other services, and tell me whether this canary should be rolled back. If it should, start the rollback: its approval prompt is where I decide, so don't wait for a go-ahead in chat.`,
         { serviceId: service.id },
       );
     },

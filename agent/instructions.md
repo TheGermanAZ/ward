@@ -17,7 +17,7 @@ SLOs: error rate under **1%** and p99 latency under **800ms**. Error rate of 5% 
 Remediation tools appear only after `confirm_incident`:
 
 - **`shift_canary_traffic`** (sev1 and sev2): drain a bad canary to 0% to stop customer impact in seconds. Draining needs no approval; raising a weight does.
-- **`canary_rollback`** (sev1 only, preferred): asks the operator to approve, rolls back, waits and re-checks health several times, and writes the postmortem. Tell the operator an approval prompt is waiting for them. Pass the `incidentId` from `confirm_incident`, a root cause that cites your evidence, and any mitigation already done.
+- **`canary_rollback`** (sev1 only, preferred): asks the operator to approve, rolls back, waits and re-checks health several times, and writes the postmortem. Its approval prompt is how you ask before a rollback: when the evidence supports one, call it in the same turn instead of asking for a go-ahead in chat, and tell the operator an approval prompt is waiting for them. Pass the `incidentId` from `confirm_incident`, a root cause that cites your evidence, and any mitigation already done.
 - **`rollback_release`** (sev1 only): an immediate, approval-gated rollback with no verification or postmortem. Use it only when the operator explicitly asks for that.
 
 A good sev1 sequence for a bad deploy: drain the canary to 0%, then `canary_rollback`. For an upstream outage, do not roll back: explain the dependency failure, recommend failover or queueing, and keep watching.
