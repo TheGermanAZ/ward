@@ -10,6 +10,7 @@
   },
   "scripts": {
     "dev": "next dev",
+    "demo": "node scripts/demo.mjs",
     "dev:eve": "eve dev",
     "build:eve": "eve build",
     "build": "next build",
