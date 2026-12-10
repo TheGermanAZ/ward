@@ -54,7 +54,11 @@ export function rel(ms: number | undefined, now: number): string {
 export const cap = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
 
 /** "Postmortem: search latency … (sample)" → "Search latency …". */
-export const postmortemHeadline = (title: string): string => cap(title.replace(/^Postmortem:\s*/i, "").replace(/\s*\(sample\)$/i, ""));
+export const postmortemHeadline = (title: string): string => {
+  const headline = title.replace(/^Postmortem:\s*/i, "").replace(/\s*\(sample\)$/i, "");
+  // "checkout-api v2.14.3 …" starts with an identifier; capitalizing it would misspell the service.
+  return /^[a-z0-9]+[-_.][\w.-]*\b/.test(headline) ? headline : cap(headline);
+};
 
 // ---------------------------------------------------------------------------------------------
 // Reading one service
@@ -365,4 +369,54 @@ export function buildEvents(
     });
   }
   return out.sort((a, b) => b.at - a.at);
+}
+
+/** The service "Emit healthy canary" recovers: the live incident's, else the worst unhealthy one, else checkout-api. */
+export function recoveryTarget(cluster: ClusterState | undefined, incidents: readonly IncidentRecord[]): ServiceId {
+  const live = activeIncident(cluster, incidents)?.serviceId;
+  if (live) return live;
+  const worst = [...(cluster?.services ?? [])].filter((s) => s.status !== "healthy").sort((a, b) => b.errorRatePct - a.errorRatePct)[0];
+  return worst?.id ?? "checkout-api";
+}
+
+/**
+ * Open incidents, the last resolved one and the newest postmortem, as per-turn client context. The
+ * Commander has no tool that reads incident or postmortem records, so this is how it can answer
+ * "draft the postmortem for the last resolved incident".
+ */
+export function summarizeRecords(incidents: readonly IncidentRecord[], postmortems: readonly PostmortemRecord[]) {
+  const incident = (i: IncidentRecord) => ({
+    incidentId: i.incidentId,
+    serviceId: i.serviceId,
+    severity: i.severity,
+    status: i.status,
+    title: i.title,
+    ...(i.suspectedVersion ? { suspectedVersion: i.suspectedVersion } : {}),
+    blastRadiusSummary: i.blastRadiusSummary,
+    diagnosedAt: i.diagnosedAt,
+    ...(i.resolvedAt ? { resolvedAt: i.resolvedAt } : {}),
+  });
+  const newest = <T,>(items: readonly T[], at: (item: T) => string) => [...items].sort((a, b) => at(b).localeCompare(at(a)))[0];
+  const lastResolved = newest(
+    incidents.filter((i) => i.status === "resolved"),
+    (i) => i.resolvedAt ?? i.diagnosedAt,
+  );
+  const pm = newest(postmortems, (p) => p.createdAt);
+  return {
+    openIncidents: incidents.filter((i) => i.status !== "resolved").map(incident),
+    lastResolvedIncident: lastResolved ? incident(lastResolved) : null,
+    latestPostmortem: pm
+      ? {
+          postmortemId: pm.postmortemId,
+          incidentId: pm.incidentId,
+          serviceId: pm.serviceId,
+          title: pm.title,
+          rootCause: pm.rootCause,
+          mitigationSteps: pm.mitigationSteps,
+          rolledBackFrom: pm.rolledBackFrom,
+          rolledBackTo: pm.rolledBackTo,
+          createdAt: pm.createdAt,
+        }
+      : null,
+  };
 }

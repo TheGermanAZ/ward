@@ -687,7 +687,7 @@ function PostmortemDetail({ postmortem: pm, ctx }: { readonly postmortem: Postmo
           <dt>Written</dt>
           <dd>{stamp(pm.createdAt)}</dd>
           <dt>Stored in</dt>
-          <dd>{pm.storageBackend === "vercel-blob" ? "Vercel Blob" : "Local storage, .data/ward"}</dd>
+          <dd>{pm.storageBackend === "vercel-blob" ? "Vercel Blob" : "Local disk (WARD_DATA_DIR)"}</dd>
         </dl>
         <div className="acts" style={{ marginTop: 20 }}>
           <button type="button" className="btn pill light" aria-expanded={full} onClick={() => setFull((value) => !value)}>

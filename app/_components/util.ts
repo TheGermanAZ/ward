@@ -1,3 +1,4 @@
+import type { EveMessagePart, EveToolPart } from "eve/react";
 import type { ServiceId } from "@/lib/contracts";
 
 export const SERVICE_ORDER: readonly ServiceId[] = ["checkout-api", "auth-edge", "billing-worker", "search-index"];
@@ -43,4 +44,21 @@ export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> 
     throw new HttpError(response.status, `${response.status} ${response.statusText}${body ? ` · ${body.slice(0, 160)}` : ""}`);
   }
   return (await response.json()) as T;
+}
+
+/** The calls each program made inside its VM, keyed by the program's call id. */
+export function nestedCalls(parts: readonly EveMessagePart[]): Map<string, EveToolPart[]> {
+  const byParent = new Map<string, EveToolPart[]>();
+  for (const part of parts) {
+    if (part.type !== "tool" || part.parentCallId === undefined) continue;
+    byParent.set(part.parentCallId, [...(byParent.get(part.parentCallId) ?? []), part]);
+  }
+  return byParent;
+}
+
+/** "list_services · get_service_metrics ×4 · …", in first-call order. */
+export function summarizeNestedCalls(calls: readonly Pick<EveToolPart, "name">[]): string {
+  const counts = new Map<string, number>();
+  for (const call of calls) counts.set(call.name, (counts.get(call.name) ?? 0) + 1);
+  return [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(" · ");
 }
