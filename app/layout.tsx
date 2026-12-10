@@ -22,7 +22,8 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { readonly children: ReactNode }) {
   return (
     <html lang="en" className={`${geist.variable} ${geistMono.variable}`}>
-      <body>
+      {/* Browser extensions (Grammarly and the like) add attributes to <body> before React hydrates. */}
+      <body suppressHydrationWarning>
         <Providers>{children}</Providers>
         <Analytics />
         <SpeedInsights />
