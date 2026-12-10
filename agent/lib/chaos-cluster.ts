@@ -354,7 +354,7 @@ function logsFor(id: ServiceId, fault: Fault | undefined, version: string, now: 
       level: "info",
       traceId: traceId(id, 2),
       message: "request served",
-      metadata: { route: "/healthz", status: 200, durationMs: BASELINES[id].p99LatencyMs / 3 },
+      metadata: { route: "/healthz", status: 200, durationMs: Math.round(BASELINES[id].p99LatencyMs / 3) },
     },
   ];
   switch (fault) {
