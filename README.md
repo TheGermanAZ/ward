@@ -152,9 +152,47 @@ The war-room dashboard (`app/`) is a Next.js 16 app that deploys with the agent 
 | Generative UI | `@json-render/shadcn` renders the Incident & Blast-Radius Briefing Card. Inline ```` ```json-render ```` fences render the same way. |
 | Analytics | `@vercel/analytics` events `chaos_drill_triggered` and `rollback_decision`, plus `@vercel/speed-insights`. |
 
-**Test totals:** 77 Vitest tests across 6 test files, including `tests/frontend-ui.test.ts`.
+**Test totals:** 95 Vitest tests across 7 test files, including `tests/frontend-ui.test.ts` and `tests/demo-commander.test.ts`.
 
 **Podman hosts:** prefix local `eve` commands with `EVE_DOCKER_PATH=/nonexistent/docker` when Podman lacks `policy.json`.
+
+## Offline demo
+
+Walk through every feature with no model key and no network:
+
+```bash
+pnpm install
+pnpm demo           # http://localhost:3103
+```
+
+`pnpm demo` sets `WARD_MOCK_MODEL=1`, which runs the Commander and the postmortem writer on a
+deterministic script (`agent/lib/demo-commander.ts`). It wipes `.data/demo` on every start, so the
+cluster begins healthy with one sample incident and postmortem; `.data/ward` is untouched. Without
+the flag, `pnpm dev` and production use the live models as before. Set `PORT` to use another port.
+
+1. Open http://localhost:3103. The lead reads "All 4 services are within SLO" and the gate is locked.
+2. Press Ctrl+K (⌘K on macOS) and pick **Deploy bad checkout**. checkout-api turns Critical, auth-edge
+   Degraded, the lead sentence and 5xx trends react, and a `chaos` event appears in Events.
+3. Click checkout-api. The detail panel opens: **Overview** (traffic split), **Logs** (the leaked
+   connection error), **Deploy** (the `MAX_ATTEMPTS = 3 → 10` diff) and **Code Mode** (empty until a run).
+4. In the Commander, click **Ask the Commander to triage checkout-api**. It runs one Code Mode program
+   (the card reads "Code Mode · 13 calls in the VM"), reads logs and the diff, records a sev1 with
+   `confirm_incident`, and opens a **Canary rollback** approval card. The top bar reads
+   "Commander: 1 rollback waiting for you".
+5. Click **Cancel** to reject it: "Rollback cancelled. Nothing changed." Then type
+   `roll back checkout-api`: it re-reads the diff and opens the approval card again.
+6. Click **Roll back to v2.14.2**. About 30 seconds later the Commander reports "Rolled back
+   checkout-api v2.14.3 → v2.14.2", the fleet is back within SLO and the gate relocks.
+7. Press 3 for **Postmortems**: the new `PM-INC-…` postmortem with its narrative. Press 2 for
+   **Incidents**: the sev1 is Resolved.
+8. Ctrl+K → **Inject billing 5xx**. The lead says billing-worker is critical with no deploy behind it.
+   Type `Triage billing-worker`: a sev2 "upstream dependency failure, not a deploy", and the Commander
+   refuses to roll back. `roll back billing-worker` is refused with the reason.
+9. Ctrl+K → **Emit healthy canary** (it targets billing-worker) to resolve the sev2, or **Reset cluster**
+   to put every service back to baseline and resolve any open incident.
+10. Try the suggestion chips and free-form chat: the blast-radius summary, the root-cause question, the
+    postmortem draft, `Show the incident briefing as a json-render card`, `drain the canary` while a
+    bad canary is live, or anything else (it answers with what it can do).
 
 ## Local quickstart
 
