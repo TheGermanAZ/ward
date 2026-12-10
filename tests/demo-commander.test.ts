@@ -18,7 +18,7 @@ import {
   respondAsPostmortemWriter,
   turnResults,
 } from "../agent/lib/demo-commander";
-import { wardModelMode } from "../agent/lib/model-mode";
+import { wardAnthropicModelId, wardModelMode } from "../agent/lib/model-mode";
 import { summarizeNestedCalls } from "../app/_components/util";
 import { postmortemHeadline, recoveryTarget, summarizeRecords } from "../app/_components/fleet-model";
 import { decodeGenUiSpecResult } from "../app/_lib/gen-ui";
@@ -219,11 +219,24 @@ describe("demo Commander outputs", () => {
     expect(narrative).toContain("retry tuning exhausted the pool.");
   });
 
-  it("picks the model mode: eval beats demo beats live", () => {
-    expect(wardModelMode({ EVE_EVALUATION: "1", WARD_MOCK_MODEL: "1" })).toBe("eval");
-    expect(wardModelMode({ WARD_MOCK_MODEL: "1" })).toBe("demo");
-    expect(wardModelMode({ WARD_MOCK_MODEL: "0" })).toBe("live");
-    expect(wardModelMode({})).toBe("live");
+  it("picks the model mode: eval beats demo beats the gateway beats a bare Anthropic key", () => {
+    const key = "sk-ant-test";
+    expect(wardModelMode({ EVE_EVALUATION: "1", WARD_MOCK_MODEL: "1", ANTHROPIC_API_KEY: key })).toBe("eval");
+    expect(wardModelMode({ WARD_MOCK_MODEL: "1", ANTHROPIC_API_KEY: key })).toBe("demo");
+    expect(wardModelMode({ WARD_MOCK_MODEL: "0" })).toBe("gateway");
+    expect(wardModelMode({})).toBe("gateway");
+    expect(wardModelMode({ AI_GATEWAY_API_KEY: "gw", ANTHROPIC_API_KEY: key })).toBe("gateway");
+    expect(wardModelMode({ VERCEL_OIDC_TOKEN: "oidc", ANTHROPIC_API_KEY: key })).toBe("gateway");
+    expect(wardModelMode({ AI_GATEWAY_API_KEY: " ", ANTHROPIC_API_KEY: key })).toBe("anthropic");
+    expect(wardModelMode({ ANTHROPIC_API_KEY: "" })).toBe("gateway");
+  });
+
+  it("calls Opus for the Commander and Sonnet for subagents on a direct Anthropic key, unless overridden", () => {
+    expect(wardAnthropicModelId("commander", {})).toBe("claude-opus-5-5");
+    expect(wardAnthropicModelId("subagent", {})).toBe("claude-sonnet-5-5");
+    const env = { WARD_ANTHROPIC_COMMANDER_MODEL: " claude-sonnet-5-5 ", WARD_ANTHROPIC_SUBAGENT_MODEL: "claude-haiku-5" };
+    expect(wardAnthropicModelId("commander", env)).toBe("claude-sonnet-5-5");
+    expect(wardAnthropicModelId("subagent", env)).toBe("claude-haiku-5");
   });
 });
 

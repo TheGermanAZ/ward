@@ -33,7 +33,7 @@ flowchart LR
   end
 
   subgraph Agent["ward agent · durable session"]
-    Model["AI Gateway<br/>auto() model router"]
+    Model["AI Gateway auto() router<br/>(or Claude direct via ANTHROPIC_API_KEY)"]
     CodeMode["Code Mode · tools/workflow.ts<br/>QuickJS fan-out over telemetry tools"]
     Telemetry["telemetry tools<br/>metrics · logs · deploys · diff"]
     Confirm["confirm_incident"]
@@ -152,7 +152,7 @@ The war-room dashboard (`app/`) is a Next.js 16 app that deploys with the agent 
 | Generative UI | `@json-render/shadcn` renders the Incident & Blast-Radius Briefing Card. Inline ```` ```json-render ```` fences render the same way. |
 | Analytics | `@vercel/analytics` events `chaos_drill_triggered` and `rollback_decision`, plus `@vercel/speed-insights`. |
 
-**Test totals:** 95 Vitest tests across 7 test files, including `tests/frontend-ui.test.ts` and `tests/demo-commander.test.ts`.
+**Test totals:** 96 Vitest tests across 7 test files, including `tests/frontend-ui.test.ts` and `tests/demo-commander.test.ts`.
 
 **Podman hosts:** prefix local `eve` commands with `EVE_DOCKER_PATH=/nonexistent/docker` when Podman lacks `policy.json`.
 
@@ -194,6 +194,30 @@ the flag, `pnpm dev` and production use the live models as before. Set `PORT` to
     postmortem draft, `Show the incident briefing as a json-render card`, `drain the canary` while a
     bad canary is live, or anything else (it answers with what it can do).
 
+## Run against Claude with an Anthropic key
+
+No AI Gateway key? Put an Anthropic key in `.env.local` and run the war room on real Claude:
+
+```bash
+echo 'ANTHROPIC_API_KEY=...' >> .env.local
+pnpm live           # http://localhost:3103
+```
+
+When neither `AI_GATEWAY_API_KEY` nor `VERCEL_OIDC_TOKEN` is set, `ANTHROPIC_API_KEY` makes ward call
+Claude directly through eve's `anthropic()` helper (`agent/lib/model-mode.ts`): the Commander runs on
+`claude-opus-5-5`, and the `log-forensics` and `postmortem-writer` subagents on `claude-sonnet-5-5`.
+Compaction uses the turn's model, so it follows. There is no `auto()` routing on this path, because its
+decider runs on the gateway. Override the IDs with `WARD_ANTHROPIC_COMMANDER_MODEL` and
+`WARD_ANTHROPIC_SUBAGENT_MODEL`. A gateway key or OIDC token always wins, and the mock flags
+(`WARD_MOCK_MODEL`, `EVE_EVALUATION`) win over both.
+
+`pnpm live` clears the mock flags, prints which route it will use (key names only, never values), and
+refuses to start without a key. Like `pnpm demo`, it wipes its own data directory, `.data/live`, on
+every start, so each drill begins from the seeded cluster. Then follow the walkthrough above: the
+Commander's words, tool order and timing differ from the scripted demo. Real Claude usually drains the
+bad canary to 0% before it opens the rollback approval, and subscribes to `slo.recovered` afterwards.
+`pnpm dev` picks the same route from `.env.local` but keeps `.data/ward`.
+
 ## Local quickstart
 
 Requires Node 26 and pnpm.
@@ -211,6 +235,7 @@ routes accept local callers on `eve dev`. To talk to the agent you need a model 
 ```bash
 # .env.local
 AI_GATEWAY_API_KEY=...            # or run `vercel env pull` after `eve link`
+ANTHROPIC_API_KEY=...             # alternative: Claude directly, used only without a gateway key
 WARD_TELEMETRY_SECRET=dev-secret  # optional: require signed webhooks
 WARD_DEMO_TOKEN=dev-token         # optional: bearer token the dashboard/curl can use as the operator
 BLOB_READ_WRITE_TOKEN=...         # optional: store state in Vercel Blob instead of .data/ward
@@ -341,7 +366,7 @@ side. If the restart is slow on your machine, cut from 0:45 to 0:52.
 
 ```text
 agent/
-  agent.ts                  model (auto() via AI Gateway; wardMockModel under eve eval)
+  agent.ts                  model (auto() via AI Gateway, Claude direct with only ANTHROPIC_API_KEY; mocks under eval/demo)
   instructions.md           incident-commander runbook
   channels/eve.ts           eve channel auth + session access for operators
   channels/telemetry.ts     custom channel: ingest/chaos/read routes + experimental.subscriptions
