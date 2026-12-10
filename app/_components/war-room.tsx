@@ -1,16 +1,18 @@
 "use client";
 
-import { activeTurn, openInteractions } from "eve/events";
-import { useEveAgent } from "eve/react";
 import { track } from "@vercel/analytics";
-import { useCallback, useEffect, useState } from "react";
-import type { ClusterState, IncidentRecord, ServiceHealth } from "@/lib/contracts";
-import { ChaosStrip } from "./chaos-strip";
-import { CodeModeCard } from "./code-mode-card";
-import { CommanderStream } from "./commander-stream";
-import { type InspectorTab, OpsInspector } from "./ops-drawer";
-import { ServiceGrid } from "./service-grid";
-import { type GateReading, StatusBar } from "./status-bar";
+import { openInteractions } from "eve/events";
+import { useEveAgent } from "eve/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ChaosAction, ClusterState, IncidentRecord, ServiceHealth, ServiceId } from "@/lib/contracts";
+import { isRollbackAsk } from "./approval-card";
+import { type Command, CommandPalette } from "./command-palette";
+import { describeActivity, isBusy, latestDecision, type SendFn } from "./commander-stream";
+import { DetailPanel, type DetailContext, type DetailTab, type Shown } from "./detail-panel";
+import { activeIncident, buildEvents, type ChaosLogEntry, type Metric, rel, type RollbackReading, TONE_RANK, toneOf } from "./fleet-model";
+import { FleetSurface } from "./fleet-surface";
+import { IncidentsSurface, PostmortemsSurface } from "./records-surface";
+import { type Surface, SURFACES, TopBar, type WaitingReading } from "./top-bar";
 import { useUiAgentBridge } from "./ui-agent-bridge";
 import { useTelemetry } from "./use-telemetry";
 import { SERVICE_ORDER } from "./util";
@@ -22,12 +24,28 @@ function writeSessionToUrl(sessionId: string | undefined) {
   History.prototype.replaceState.call(window.history, window.history.state, "", url);
 }
 
+/** `slo_watch` runs on `*\/15 * * * *` (agent/schedules/slo_watch.ts). */
+const SLO_WATCH_PERIOD_S = 15 * 60;
+const DESKTOP = "(min-width: 761px)";
+
+type Selection = { fleet?: ServiceId; incidents?: string; postmortems?: string };
+
+function useNow(intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(id);
+  }, [intervalMs]);
+  return now;
+}
+
+const isTyping = (target: EventTarget | null) =>
+  target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+
 export function WarRoom({ initialSessionId }: { readonly initialSessionId: string | undefined }) {
   const telemetry = useTelemetry();
   useUiAgentBridge();
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("briefing");
-  // The cluster reports locked/unlocked; a lock the war room saw close after arming is "relocked".
-  const [sawUnlocked, setSawUnlocked] = useState(false);
+  const now = useNow();
 
   const agent = useEveAgent({
     initialSession: initialSessionId ? { sessionId: initialSessionId, streamIndex: 0 } : undefined,
@@ -35,25 +53,211 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
     onSessionChange: (session) => writeSessionToUrl(session?.sessionId),
   });
 
-  const cluster = telemetry.cluster.data;
-  const incidents = telemetry.incidents.data?.incidents ?? [];
-  const openIncidents = incidents.filter((incident) => incident.status !== "resolved");
-  const investigating = agent.status !== "idle" || activeTurn(agent.view) !== undefined;
-  const pendingApprovals = openInteractions(agent.view).filter(
-    (item) => item.request.kind !== "sign-in" && item.status === "open",
-  );
+  const [surface, setSurfaceState] = useState<Surface>("fleet");
+  const [sel, setSel] = useState<Selection>({});
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [noAnim, setNoAnim] = useState(true);
+  const [metric, setMetric] = useState<Metric>("err");
+  const [tabs, setTabs] = useState<Partial<Record<ServiceId, DetailTab>>>({});
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [chaosLog, setChaosLog] = useState<readonly ChaosLogEntry[]>([]);
+  const [sawUnlocked, setSawUnlocked] = useState(false);
+  const [reviewNonce, setReviewNonce] = useState(0);
+  const focusRow = useRef<string | undefined>(undefined);
 
+  const cluster = telemetry.cluster.data;
+  const incidents = useMemo(() => telemetry.incidents.data?.incidents ?? [], [telemetry.incidents.data]);
+  const postmortems = useMemo(() => telemetry.postmortems.data?.postmortems ?? [], [telemetry.postmortems.data]);
+  const busy = isBusy(agent);
+  const pending = openInteractions(agent.view).filter((item) => item.request.kind !== "sign-in" && item.status === "open");
+  const decision = useMemo(() => latestDecision(agent.messages), [agent.messages]);
+
+  // ---------- the gate's story: locked, unlocked, relocked ----------
   const clusterGate = cluster?.remediationGate;
   useEffect(() => {
     if (clusterGate === "unlocked") setSawUnlocked(true);
   }, [clusterGate]);
-  const gate: GateReading | undefined =
-    clusterGate === undefined ? undefined : clusterGate === "unlocked" ? "unlocked" : sawUnlocked ? "relocked" : "locked";
+  const gate = clusterGate === undefined ? undefined : clusterGate === "unlocked" ? "unlocked" : sawUnlocked ? "relocked" : "locked";
 
+  // ---------- chaos results join the events list ----------
+  const { chaosResult } = telemetry;
+  useEffect(() => {
+    if (!chaosResult) return;
+    setChaosLog((log) => [{ at: chaosResult.at, action: chaosResult.action, ok: chaosResult.ok, message: chaosResult.message }, ...log].slice(0, 20));
+  }, [chaosResult]);
+
+  // ---------- selection ----------
+  const shownId = sel[surface];
+  const shown: Shown | undefined =
+    shownId === undefined
+      ? undefined
+      : surface === "fleet"
+        ? { kind: "service", id: shownId as ServiceId }
+        : surface === "incidents"
+          ? { kind: "incident", id: shownId }
+          : { kind: "postmortem", id: shownId };
+
+  const openPanel = useCallback((animate: boolean) => {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setNoAnim(!animate || reduced);
+    setPanelOpen(true);
+  }, []);
+
+  const select = useCallback(
+    (on: Surface, id: string, opts: { open?: boolean; focus?: boolean; animate?: boolean } = {}) => {
+      setSel((current) => ({ ...current, [on]: id }));
+      if (opts.focus !== false) focusRow.current = `${on}:${id}`;
+      if (opts.open !== false) openPanel(opts.animate !== false);
+    },
+    [openPanel],
+  );
+
+  const closePanel = useCallback(() => {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setNoAnim(reduced);
+    setPanelOpen(false);
+    const id = sel[surface];
+    if (id) focusRow.current = `${surface}:${id}`;
+  }, [sel, surface]);
+
+  const setSurface = useCallback(
+    (next: Surface) => {
+      setSurfaceState(next);
+      if (sel[next] === undefined) {
+        setPanelOpen(false);
+      } else {
+        setNoAnim(true);
+        setPanelOpen(true);
+      }
+    },
+    [sel],
+  );
+
+  // Move focus to a row after the render that made it current.
+  useEffect(() => {
+    const key = focusRow.current;
+    if (!key) return;
+    focusRow.current = undefined;
+    document.querySelector<HTMLElement>(`[data-row="${CSS.escape(key)}"]`)?.focus({ preventScroll: false });
+  });
+
+  // First snapshot on a desktop: open the most severe service, the way an on-call would.
+  const autoOpened = useRef(false);
+  useEffect(() => {
+    if (autoOpened.current || !cluster) return;
+    autoOpened.current = true;
+    if (!window.matchMedia(DESKTOP).matches) return;
+    const worst = [...cluster.services].sort(
+      (a, b) => TONE_RANK[toneOf(a, incidents)] - TONE_RANK[toneOf(b, incidents)] || b.errorRatePct - a.errorRatePct,
+    )[0];
+    if (worst) select("fleet", worst.id, { focus: false, animate: false });
+  }, [cluster, incidents, select]);
+
+  // Let the first paint settle before the drawer may animate.
+  useEffect(() => {
+    if (!noAnim || !panelOpen) return;
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setNoAnim(window.matchMedia("(prefers-reduced-motion: reduce)").matches));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [noAnim, panelOpen]);
+
+  // ---------- talking to the Commander ----------
+  const send: SendFn = useCallback(
+    async (message, focus) => {
+      await agent.send(message, {
+        clientContext: {
+          surface: "ward-fleet",
+          ...(cluster ? { cluster: summarizeCluster(cluster) } : {}),
+          ...(focus ?? {}),
+        },
+      });
+    },
+    [agent, cluster],
+  );
+  const dispatch = useCallback(
+    (message: string, focus?: Record<string, unknown>) => {
+      send(message, focus).catch(() => {
+        // The failure surfaces through agent.error and the failed optimistic message.
+      });
+    },
+    [send],
+  );
+
+  const showCommanderFor = useCallback(
+    (serviceId: ServiceId | undefined) => {
+      const id = serviceId ?? sel.fleet ?? SERVICE_ORDER[0]!;
+      setSurfaceState("fleet");
+      setTabs((current) => ({ ...current, [id]: "overview" }));
+      select("fleet", id, { focus: false, animate: !panelOpen });
+    },
+    [panelOpen, sel.fleet, select],
+  );
+
+  const triageService = useCallback(
+    (service: ServiceHealth) => {
+      showCommanderFor(service.id);
+      dispatch(
+        `Triage ${service.id} (${service.name}). It is ${service.status}: error rate ${service.errorRatePct.toFixed(2)}%, p99 ${Math.round(service.p99LatencyMs)} ms, canary ${service.activeVersion} at ${service.canaryWeightPct}% over ${service.previousVersion}. ` +
+          `Use Code Mode to correlate its logs and recent deploy diff with the other services, and tell me whether this canary should be rolled back. Ask me before any rollback.`,
+        { serviceId: service.id },
+      );
+    },
+    [dispatch, showCommanderFor],
+  );
+
+  const investigateIncident = useCallback(
+    (incident: IncidentRecord | undefined) => {
+      dispatch(buildInvestigationPrompt(cluster, incident), incident ? { incidentId: incident.incidentId } : undefined);
+    },
+    [cluster, dispatch],
+  );
+
+  const newSession = useCallback(() => {
+    agent.newSession();
+    writeSessionToUrl(undefined);
+  }, [agent]);
+
+  /** Bring the waiting decision into view and put focus on its first answer. */
+  const goToApproval = useCallback(() => {
+    const target = decision?.serviceId ?? activeIncident(cluster, incidents)?.serviceId ?? sel.fleet;
+    showCommanderFor(target);
+    setReviewNonce((n) => n + 1);
+  }, [cluster, decision?.serviceId, incidents, sel.fleet, showCommanderFor]);
+
+  useEffect(() => {
+    if (reviewNonce === 0) return;
+    const frame = requestAnimationFrame(() => {
+      const card = document.querySelector<HTMLElement>(".detail .ask");
+      if (!card) return;
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      card.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+      card.querySelector<HTMLButtonElement>(".acts button:not(:disabled)")?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reviewNonce]);
+
+  /** The composer's message: make sure the Commander's conversation is on screen, then send. */
+  const composerSend: SendFn = useCallback(
+    async (message, focus) => {
+      if (shown?.kind === "service") {
+        setTabs((current) => ({ ...current, [shown.id]: "overview" }));
+      } else if (shown?.kind === "postmortem" || (shown?.kind === "incident" && incidents.find((i) => i.incidentId === shown.id)?.status === "resolved")) {
+        showCommanderFor(typeof focus?.serviceId === "string" ? (SERVICE_ORDER.find((id) => id === focus.serviceId) ?? undefined) : undefined);
+      }
+      await send(message, focus);
+    },
+    [incidents, send, shown, showCommanderFor],
+  );
+
+  // ---------- chaos ----------
   const { runChaos, refreshAll } = telemetry;
   const onChaos = useCallback(
-    (action: Parameters<typeof runChaos>[0]) => {
-      // A reset starts the gate's story over.
+    (action: ChaosAction) => {
       if (action.action === "reset_cluster") setSawUnlocked(false);
       void runChaos(action);
     },
@@ -64,122 +268,259 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
     void refreshAll();
   }, [refreshAll]);
 
-  const dispatch = useCallback(
-    (message: string, focus?: Record<string, unknown>) => {
-      void agent
-        .send(message, {
-          clientContext: {
-            surface: "ward-war-room",
-            ...(cluster ? { cluster: summarizeCluster(cluster) } : {}),
-            ...(focus ?? {}),
-          },
-        })
-        .catch(() => {
-          // The failure surfaces through agent.error / the failed optimistic message.
-        });
+  // ---------- keyboard ----------
+  const keyState = useRef({ surface, sel, panelOpen, paletteOpen, setSurface, select, closePanel });
+  keyState.current = { surface, sel, panelOpen, paletteOpen, setSurface, select, closePanel };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const k = keyState.current;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+        return;
+      }
+      if (k.paletteOpen) return; // the palette owns the keyboard while open
+      const typing = isTyping(event.target);
+      if (event.key === "Escape") {
+        if (typing && event.target instanceof HTMLElement) {
+          event.target.blur();
+          return;
+        }
+        if (k.panelOpen) k.closePanel();
+        return;
+      }
+      if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
+      const surfaceKey = SURFACES.find((item) => item.key === event.key);
+      if (surfaceKey) {
+        k.setSurface(surfaceKey.id);
+        return;
+      }
+      if (event.key === "/") {
+        event.preventDefault();
+        setPaletteOpen(true);
+        return;
+      }
+      const target = event.target instanceof HTMLElement ? event.target : undefined;
+      const down = event.key === "j" || event.key === "ArrowDown";
+      const up = event.key === "k" || event.key === "ArrowUp";
+      if (down || up) {
+        if (target?.closest(".detail") || target?.closest('[role="tablist"]')) return;
+        const rows = [...document.querySelectorAll<HTMLElement>(`[data-row^="${k.surface}:"]`)];
+        if (rows.length === 0) return;
+        event.preventDefault();
+        const ids = rows.map((row) => row.dataset.row!.slice(k.surface.length + 1));
+        const at = ids.indexOf(k.sel[k.surface] ?? "");
+        const next = ids[at < 0 ? 0 : Math.min(ids.length - 1, Math.max(0, at + (down ? 1 : -1)))]!;
+        // With the panel open, moving swaps the detail at once; keyboard moves never animate.
+        k.select(k.surface, next, { open: k.panelOpen, animate: false });
+        return;
+      }
+      if (event.key === "Enter" && target?.dataset.row) {
+        const id = target.dataset.row.slice(k.surface.length + 1);
+        k.select(k.surface, id);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+
+  // ---------- readings for the chrome ----------
+  const rollback: RollbackReading | undefined =
+    decision && isRollbackAsk(decision.interaction, decision.callName) && decision.interaction.status === "open"
+      ? {
+          state: decision.interaction.answer ? "running" : "awaiting",
+          serviceId: decision.serviceId,
+          targetVersion: targetOf(decision.callInput),
+        }
+      : undefined;
+
+  const waiting: WaitingReading =
+    pending.length > 0
+      ? {
+          text: `${pending.length} ${pending.some((item) => /roll\s?-?back|canary/i.test(`${item.request.title ?? ""} ${item.request.prompt}`)) ? "rollback" : "decision"}${pending.length === 1 ? "" : "s"} waiting for you`,
+          active: true,
+          title: "Review the decision the Commander is waiting on",
+        }
+      : busy
+        ? { text: describeActivity(agent), active: true, title: "Open the Commander" }
+        : { text: `standing by · gate ${gate ?? "locked"}`, active: false };
+
+  const sync = telemetry.cluster.error
+    ? "Telemetry offline"
+    : telemetry.cluster.lastFetchedAt
+      ? `Synced ${rel(telemetry.cluster.lastFetchedAt, now)}`
+      : "Connecting";
+
+  const events = useMemo(() => buildEvents(cluster, incidents, postmortems, chaosLog), [cluster, incidents, postmortems, chaosLog]);
+
+  const commands = useMemo<Command[]>(() => {
+    const confirm = "Injects a fault into, or resets, the live cluster";
+    const checkout = cluster?.services.find((s) => s.id === "checkout-api");
+    const billing = cluster?.services.find((s) => s.id === "billing-worker");
+    const pendingChaos = telemetry.pendingChaos;
+    const secondsLeft = SLO_WATCH_PERIOD_S - (Math.floor(now / 1000) % SLO_WATCH_PERIOD_S);
+    const chaos = (action: ChaosAction["action"], label: string, em: string, on?: boolean): Command => ({
+      key: action,
+      group: "Chaos drills",
+      label,
+      em: pendingChaos === action ? "running…" : em,
+      tag: action,
+      on,
+      disabled: pendingChaos !== undefined,
+      confirm,
+      run: () => onChaos({ action } as ChaosAction),
+    });
+    const list: Command[] = [
+      chaos("deploy_bad_checkout", "Deploy bad checkout", "ship a regressing checkout-api canary", checkout !== undefined && checkout.canaryWeightPct > 0 && checkout.status !== "healthy"),
+      chaos("inject_billing_5xx", "Inject billing 5xx", "make billing-worker fail upstream calls", billing !== undefined && billing.status !== "healthy"),
+      chaos("emit_canary_healthy", "Emit healthy canary", "checkout-api sends slo.recovered"),
+      chaos("reset_cluster", "Reset cluster", "every service back to baseline"),
+      {
+        key: "check_now",
+        group: "Chaos drills",
+        label: "Check now",
+        em: `refresh all 4 services · slo_watch runs in ${Math.ceil(secondsLeft / 60)}m`,
+        tag: "telemetry",
+        run: checkNow,
+      },
+    ];
+    if (pending.length > 0) {
+      list.push({ key: "review", group: "Commander", label: "Review the waiting decision", em: decision?.incidentId ?? "", tag: "ctx.ask", run: goToApproval });
+    }
+    const incident = activeIncident(cluster, incidents);
+    list.push({
+      key: "investigate",
+      group: "Commander",
+      label: incident ? `Investigate ${incident.incidentId}` : "Investigate the cluster",
+      em: "triage all 4 services in Code Mode",
+      tag: "Code Mode",
+      disabled: busy,
+      run: () => {
+        showCommanderFor(incident?.serviceId);
+        investigateIncident(incident);
+      },
+    });
+    for (const s of cluster?.services ?? []) {
+      list.push({ key: `triage-${s.id}`, group: "Commander", label: `Triage ${s.id}`, tag: "Code Mode", disabled: busy, run: () => triageService(s) });
+    }
+    list.push({ key: "new-session", group: "Commander", label: "Start a new Commander session", tag: agent.session?.sessionId.slice(0, 10) ?? "", run: newSession });
+    for (const s of cluster?.services ?? []) {
+      const tone = toneOf(s, incidents);
+      list.push({
+        key: `go-${s.id}`,
+        group: "Go to",
+        label: s.id,
+        em: s.name,
+        tag: tone === "live" ? "live incident" : s.status,
+        run: () => {
+          setSurfaceState("fleet");
+          select("fleet", s.id);
+        },
+      });
+    }
+    list.push(
+      { key: "go-incidents", group: "Go to", label: "Incidents", tag: "2", run: () => setSurface("incidents") },
+      { key: "go-postmortems", group: "Go to", label: "Postmortems", tag: "3", run: () => setSurface("postmortems") },
+    );
+    return list;
+  }, [
+    agent.session?.sessionId,
+    busy,
+    checkNow,
+    cluster,
+    decision?.incidentId,
+    goToApproval,
+    incidents,
+    investigateIncident,
+    newSession,
+    now,
+    onChaos,
+    pending.length,
+    select,
+    setSurface,
+    showCommanderFor,
+    telemetry.pendingChaos,
+    triageService,
+  ]);
+
+  const ctx: DetailContext = {
+    agent,
+    cluster,
+    incidents,
+    postmortems,
+    decision,
+    now,
+    send,
+    onClose: closePanel,
+    onReview: goToApproval,
+    onNewSession: newSession,
+    onTriageService: triageService,
+    onInvestigateIncident: (incident) => investigateIncident(incident),
+    onOpenService: (id) => {
+      setSurfaceState("fleet");
+      select("fleet", id, { focus: false, animate: false });
     },
-    [agent, cluster],
-  );
-
-  const investigateActive = useCallback(() => {
-    const incident =
-      openIncidents.find((item) => item.incidentId === cluster?.activeIncidentId) ?? openIncidents[0];
-    dispatch(buildInvestigationPrompt(cluster, incident), incident ? { incidentId: incident.incidentId } : undefined);
-  }, [cluster, dispatch, openIncidents]);
-
-  const investigateService = useCallback(
-    (service: ServiceHealth) => {
-      dispatch(
-        `Triage ${service.id} (${service.name}). It is ${service.status}: error rate ${service.errorRatePct.toFixed(2)}%, p99 ${Math.round(service.p99LatencyMs)} ms, canary ${service.activeVersion} at ${service.canaryWeightPct}% over ${service.previousVersion}. ` +
-          `Use Code Mode to correlate its logs and recent deploy diff with the other services, and tell me whether this canary should be rolled back. Ask me before any rollback.`,
-        { serviceId: service.id },
-      );
+    onOpenPostmortem: (id) => {
+      setSurfaceState("postmortems");
+      select("postmortems", id, { focus: false, animate: false });
     },
-    [dispatch],
-  );
+    currentSessionId: agent.session?.sessionId,
+  };
 
-  const investigateIncident = useCallback(
-    (incident: IncidentRecord) => {
-      dispatch(buildInvestigationPrompt(cluster, incident), { incidentId: incident.incidentId });
-    },
-    [cluster, dispatch],
-  );
-
-  const newInvestigation = useCallback(() => {
-    agent.newSession();
-    writeSessionToUrl(undefined);
-  }, [agent]);
-
-  const jumpToApproval = useCallback(() => {
-    const first = pendingApprovals[0];
-    if (!first) return;
-    const card = document.getElementById(`approval-${first.interactionId}`);
-    if (!card) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    card.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
-    card.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
-  }, [pendingApprovals]);
+  const tab: DetailTab = shown?.kind === "service" ? (tabs[shown.id] ?? "overview") : "overview";
 
   return (
-    <div className="war-grid min-h-dvh">
-      <main className="mx-auto w-full max-w-[1280px] px-3 py-3 sm:px-4 sm:py-4" aria-label="Ward incident war room">
-        <StatusBar
-          cluster={cluster}
-          clusterError={telemetry.cluster.error}
-          lastFetchedAt={telemetry.cluster.lastFetchedAt}
-          gate={gate}
-          awaitingApproval={pendingApprovals.length > 0}
-          onJumpToApproval={jumpToApproval}
-          onCheckNow={checkNow}
-        />
-
-        <ChaosStrip
-          cluster={cluster}
-          pending={telemetry.pendingChaos}
-          result={telemetry.chaosResult}
-          onChaos={onChaos}
-          onCheckNow={checkNow}
-        />
-
-        <ServiceGrid
-          cluster={cluster}
-          error={telemetry.cluster.error}
-          loading={telemetry.cluster.loading}
-          incidents={incidents}
-          onRetry={() => void telemetry.cluster.refresh()}
-          onInvestigateService={investigateService}
-          investigating={investigating}
-        />
-
-        <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
-          <div className="grid min-w-0 grid-cols-1 gap-3">
-            <OpsInspector
-              tab={inspectorTab}
-              onTab={setInspectorTab}
-              cluster={cluster}
-              subscriptions={cluster?.subscriptions ?? []}
-              incidents={telemetry.incidents}
-              postmortems={telemetry.postmortems}
-              onRefresh={() => void refreshAll()}
-              onInvestigateIncident={investigateIncident}
-              investigating={investigating}
-              currentSessionId={agent.session?.sessionId}
-            />
-            <CodeModeCard stats={cluster?.codeModeLastStats} />
-          </div>
-          <div className="min-w-0">
-            <CommanderStream
-              agent={agent}
-              onNewInvestigation={newInvestigation}
-              onInvestigate={investigateActive}
-              investigating={investigating}
-              activeIncidentId={cluster?.activeIncidentId}
-            />
-          </div>
-        </div>
+    <div className={`app${panelOpen && shown ? " panel-open" : ""}${noAnim ? " no-anim" : ""}`}>
+      <TopBar
+        surface={surface}
+        onSurface={setSurface}
+        sync={sync}
+        waiting={waiting}
+        onWaiting={pending.length > 0 ? goToApproval : () => showCommanderFor(decision?.serviceId ?? activeIncident(cluster, incidents)?.serviceId)}
+        onPalette={() => setPaletteOpen(true)}
+      />
+      <main className="main" aria-label="Ward fleet">
+        {surface === "fleet" ? (
+          <FleetSurface
+            cluster={cluster}
+            clusterError={telemetry.cluster.error}
+            loading={telemetry.cluster.loading}
+            incidents={incidents}
+            rollback={rollback}
+            now={now}
+            metric={metric}
+            onMetric={setMetric}
+            selected={panelOpen ? sel.fleet : undefined}
+            onSelect={(id) => select("fleet", id)}
+            onRetry={() => void telemetry.cluster.refresh()}
+            events={events}
+            awaitingApproval={pending.length > 0}
+            onReview={goToApproval}
+          />
+        ) : surface === "incidents" ? (
+          <IncidentsSurface feed={telemetry.incidents} now={now} selected={panelOpen ? sel.incidents : undefined} onSelect={(id) => select("incidents", id)} />
+        ) : (
+          <PostmortemsSurface feed={telemetry.postmortems} now={now} selected={panelOpen ? sel.postmortems : undefined} onSelect={(id) => select("postmortems", id)} />
+        )}
       </main>
+      <DetailPanel
+        open={panelOpen && shown !== undefined}
+        shown={shown}
+        tab={tab}
+        onTab={(next) => {
+          if (shown?.kind === "service") setTabs((current) => ({ ...current, [shown.id]: next }));
+        }}
+        ctx={ctx}
+        onComposerSend={composerSend}
+      />
+      {paletteOpen ? <CommandPalette commands={commands} onClose={() => setPaletteOpen(false)} /> : null}
     </div>
   );
+}
+
+function targetOf(input: unknown): string | undefined {
+  const record = input && typeof input === "object" ? (input as Record<string, unknown>) : undefined;
+  return typeof record?.targetVersion === "string" ? record.targetVersion : undefined;
 }
 
 function buildInvestigationPrompt(cluster: ClusterState | undefined, incident: IncidentRecord | undefined): string {
