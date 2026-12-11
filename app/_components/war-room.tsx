@@ -9,7 +9,18 @@ import { isRollbackAsk } from "./approval-card";
 import { type Command, CommandPalette } from "./command-palette";
 import { describeActivity, isBusy, latestDecision, type SendFn } from "./commander-stream";
 import { DetailPanel, type DetailContext, type DetailTab, type Shown } from "./detail-panel";
-import { activeIncident, buildEvents, type ChaosLogEntry, type Metric, rel, type RollbackReading, TONE_RANK, toneOf } from "./fleet-model";
+import {
+  activeIncident,
+  buildEvents,
+  type ChaosLogEntry,
+  type Metric,
+  recoveryTarget,
+  rel,
+  type RollbackReading,
+  summarizeRecords,
+  TONE_RANK,
+  toneOf,
+} from "./fleet-model";
 import { FleetSurface } from "./fleet-surface";
 import { IncidentsSurface, PostmortemsSurface } from "./records-surface";
 import { type Surface, SURFACES, TopBar, type WaitingReading } from "./top-bar";
@@ -173,11 +184,12 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
         clientContext: {
           surface: "ward-fleet",
           ...(cluster ? { cluster: summarizeCluster(cluster) } : {}),
+          records: summarizeRecords(incidents, postmortems),
           ...(focus ?? {}),
         },
       });
     },
-    [agent, cluster],
+    [agent, cluster, incidents, postmortems],
   );
   const dispatch = useCallback(
     (message: string, focus?: Record<string, unknown>) => {
@@ -203,7 +215,7 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
       showCommanderFor(service.id);
       dispatch(
         `Triage ${service.id} (${service.name}). It is ${service.status}: error rate ${service.errorRatePct.toFixed(2)}%, p99 ${Math.round(service.p99LatencyMs)} ms, canary ${service.activeVersion} at ${service.canaryWeightPct}% over ${service.previousVersion}. ` +
-          `Use Code Mode to correlate its logs and recent deploy diff with the other services, and tell me whether this canary should be rolled back. Ask me before any rollback.`,
+          `Use Code Mode to correlate its logs and recent deploy diff with the other services, and tell me whether this canary should be rolled back. If it should, start the rollback: its approval prompt is where I decide, so don't wait for a go-ahead in chat.`,
         { serviceId: service.id },
       );
     },
@@ -358,6 +370,7 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
     const checkout = cluster?.services.find((s) => s.id === "checkout-api");
     const billing = cluster?.services.find((s) => s.id === "billing-worker");
     const pendingChaos = telemetry.pendingChaos;
+    const recovering = recoveryTarget(cluster, incidents);
     const secondsLeft = SLO_WATCH_PERIOD_S - (Math.floor(now / 1000) % SLO_WATCH_PERIOD_S);
     const chaos = (action: ChaosAction["action"], label: string, em: string, on?: boolean): Command => ({
       key: action,
@@ -373,7 +386,10 @@ export function WarRoom({ initialSessionId }: { readonly initialSessionId: strin
     const list: Command[] = [
       chaos("deploy_bad_checkout", "Deploy bad checkout", "ship a regressing checkout-api canary", checkout !== undefined && checkout.canaryWeightPct > 0 && checkout.status !== "healthy"),
       chaos("inject_billing_5xx", "Inject billing 5xx", "make billing-worker fail upstream calls", billing !== undefined && billing.status !== "healthy"),
-      chaos("emit_canary_healthy", "Emit healthy canary", "checkout-api sends slo.recovered"),
+      {
+        ...chaos("emit_canary_healthy", "Emit healthy canary", `${recovering} sends slo.recovered`),
+        run: () => onChaos({ action: "emit_canary_healthy", serviceId: recovering }),
+      },
       chaos("reset_cluster", "Reset cluster", "every service back to baseline"),
       {
         key: "check_now",
@@ -554,3 +570,4 @@ function summarizeCluster(cluster: ClusterState) {
     })),
   };
 }
+

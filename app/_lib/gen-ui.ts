@@ -182,13 +182,34 @@ export function toJsonRenderSpec(spec: GenUiSpec): Spec {
 const STATUS_RANK: Record<ServiceStatus, number> = { critical: 0, degraded: 1, healthy: 2 };
 const SEVERITY_RANK: Record<IncidentRecord["severity"], number> = { sev1: 0, sev2: 1 };
 
+/** A canary taking part of the traffic. A finished rollout or a rollback runs at 100% and is no canary. */
+const isSplit = (s: ServiceHealth): boolean => s.activeVersion !== s.previousVersion && s.canaryWeightPct > 0 && s.canaryWeightPct < 100;
+const isDrainedCanary = (s: ServiceHealth): boolean => s.activeVersion !== s.previousVersion && s.canaryWeightPct === 0;
+
+/** The table's release cell: the version, plus its traffic share while it is a canary. */
+function releaseOf(s: ServiceHealth): string {
+  if (isSplit(s)) return `${s.activeVersion} @ ${Math.round(s.canaryWeightPct)}%`;
+  if (isDrainedCanary(s)) return `${s.activeVersion} drained, ${s.previousVersion} serving`;
+  return s.activeVersion;
+}
+
 function byImpact(a: ServiceHealth, b: ServiceHealth): number {
   return STATUS_RANK[a.status] - STATUS_RANK[b.status] || b.errorRatePct - a.errorRatePct || a.id.localeCompare(b.id);
 }
 
-function clockOf(iso: string): string {
+/**
+ * `HH:MM:SS` in the viewer's local time, the same clock the fleet table, events and logs use
+ * (`clock` in `fleet-model.ts`). `timeZone` pins it, for tests and server renders.
+ */
+export function clockOf(iso: string, timeZone?: string): string {
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : `${date.toISOString().slice(11, 19)} UTC`;
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit", ...(timeZone ? { timeZone } : {}) });
+}
+
+export interface BriefingOptions {
+  /** IANA zone for the card's clock times. Defaults to the runtime's local zone. */
+  readonly timeZone?: string;
 }
 
 /** The incident a briefing leads with: the cluster's active one, else the most severe open one. */
@@ -213,7 +234,9 @@ export function leadIncident(
 export function buildIncidentBriefingSpec(
   cluster: ClusterState | undefined,
   incidents: readonly IncidentRecord[],
+  options: BriefingOptions = {},
 ): GenUiSpec {
+  const clock = (iso: string) => clockOf(iso, options.timeZone);
   const elements: Record<string, GenUiElement> = {};
   const add = (key: string, type: GenUiComponent, props: Record<string, unknown>, children?: readonly string[]) => {
     elements[key] = children ? { type, props, children } : { type, props };
@@ -274,7 +297,7 @@ export function buildIncidentBriefingSpec(
         label: `Blast radius: ${impacted.length} of ${services.length} services impacted`,
       }),
     ];
-    if (suspect && suspect.activeVersion !== suspect.previousVersion) {
+    if (suspect && (isSplit(suspect) || isDrainedCanary(suspect))) {
       meters.push(
         add("canary", "Progress", {
           value: Math.round(suspect.canaryWeightPct),
@@ -293,11 +316,9 @@ export function buildIncidentBriefingSpec(
           service.status,
           service.errorRatePct.toFixed(2),
           `${Math.round(service.p99LatencyMs)} ms`,
-          service.activeVersion === service.previousVersion
-            ? service.activeVersion
-            : `${service.activeVersion} @ ${Math.round(service.canaryWeightPct)}%`,
+          releaseOf(service),
         ]),
-        caption: `Snapshot ${clockOf(cluster.updatedAt)}`,
+        caption: `Snapshot ${clock(cluster.updatedAt)}`,
       }),
     );
   }
@@ -310,7 +331,7 @@ export function buildIncidentBriefingSpec(
         type: "multiple",
         items: open.map((incident) => ({
           title: `${incident.incidentId} · ${incident.serviceId} · ${incident.severity} · ${incident.status}`,
-          content: `${incident.blastRadiusSummary}${incident.suspectedVersion ? ` Suspect ${incident.suspectedVersion}.` : ""} Diagnosed ${clockOf(incident.diagnosedAt)}.`,
+          content: `${incident.blastRadiusSummary}${incident.suspectedVersion ? ` Suspect ${incident.suspectedVersion}.` : ""} Diagnosed ${clock(incident.diagnosedAt)}.`,
         })),
       }),
     );
@@ -338,7 +359,7 @@ export function buildIncidentBriefingSpec(
     {
       title: "Incident & Blast-Radius Briefing",
       description: cluster
-        ? `Live from telemetry · ${clockOf(cluster.updatedAt)} · ${cluster.storageBackend === "vercel-blob" ? "Vercel Blob" : "local"} storage`
+        ? `Live from telemetry · ${clock(cluster.updatedAt)} · ${cluster.storageBackend === "vercel-blob" ? "Vercel Blob" : "local"} storage`
         : "Live from telemetry",
       maxWidth: "full",
     },
@@ -354,7 +375,7 @@ function nextStep(
   lead: IncidentRecord | undefined,
 ): string {
   if (!cluster) return "Wait for the first telemetry snapshot.";
-  if (suspect && suspect.status !== "healthy" && suspect.activeVersion !== suspect.previousVersion) {
+  if (suspect && suspect.status !== "healthy" && (isSplit(suspect) || isDrainedCanary(suspect))) {
     return `Have the Commander confirm ${suspect.id} ${suspect.activeVersion} as root cause, then approve a rollback to ${suspect.previousVersion}. Ward asks the operator before any rollback.`;
   }
   if (lead) return `Investigate ${lead.incidentId} with the Commander to name the root cause.`;

@@ -284,7 +284,11 @@ export default defineChannel<undefined, void, { address: string }>({
       const state = await applyChaosAction(action);
       await eventsForChaos(experimental.subscriptions.emit, action, state.updatedAt);
       if (action.action === "emit_canary_healthy") await resolveIncidentsFor(action.serviceId ?? "checkout-api");
-      if (action.action === "reset_cluster") await setRemediationGate("locked", undefined);
+      if (action.action === "reset_cluster") {
+        // Every service is back to baseline, so no drill incident can still be live.
+        for (const serviceId of SERVICE_IDS) await resolveIncidentsFor(serviceId);
+        await setRemediationGate("locked", undefined);
+      }
       return json(await getClusterState());
     }),
 

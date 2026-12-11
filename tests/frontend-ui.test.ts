@@ -6,6 +6,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Result } from "effect";
 import {
   buildIncidentBriefingSpec,
+  clockOf,
   decodeGenUiSpecResult,
   extractJsonRenderSpecs,
   GEN_UI_COMPONENTS,
@@ -83,7 +84,7 @@ const ofType = (spec: GenUiSpec, type: string) => walk(spec).filter((element) =>
 
 describe("buildIncidentBriefingSpec", () => {
   it("leads with the active incident and sizes the blast radius from the fleet", () => {
-    const spec = buildIncidentBriefingSpec(BROKEN, [INCIDENT]);
+    const spec = buildIncidentBriefingSpec(BROKEN, [INCIDENT], { timeZone: "UTC" });
 
     expect(spec.root).toBe("briefing");
     expect(spec.elements.briefing).toMatchObject({ type: "Card", props: { title: "Incident & Blast-Radius Briefing" } });
@@ -101,7 +102,7 @@ describe("buildIncidentBriefingSpec", () => {
     // Most impacted first: critical, then degraded, then healthy by id.
     expect(rows.map((row) => row[0])).toEqual(["checkout-api", "billing-worker", "auth-edge", "search-index"]);
     expect(rows[0]).toEqual(["checkout-api", "critical", "12.50", "1800 ms", "v2.4.0 @ 25%"]);
-    expect(table?.props.caption).toBe("Snapshot 10:15:30 UTC");
+    expect(table?.props.caption).toBe("Snapshot 10:15:30");
 
     const [accordion] = ofType(spec, "Accordion");
     expect(accordion?.props.items).toEqual([
@@ -111,6 +112,33 @@ describe("buildIncidentBriefingSpec", () => {
     const texts = ofType(spec, "Text").map((element) => String(element.props.text));
     expect(texts[0]).toContain("approve a rollback to v2.3.9");
     expect(texts[1]).toContain("482,113 B scanned");
+  });
+
+  it("writes clock times in the viewer's zone, like the rest of the war room, with no UTC suffix", () => {
+    const spec = buildIncidentBriefingSpec(BROKEN, [INCIDENT], { timeZone: "America/New_York" });
+    expect(ofType(spec, "Table")[0]?.props.caption).toBe("Snapshot 05:15:30");
+    expect(String(spec.elements.briefing?.props.description)).toContain("· 05:15:30 ·");
+    expect(String((ofType(spec, "Accordion")[0]?.props.items as { content: string }[])[0]?.content)).toContain("Diagnosed 05:14:00.");
+    expect(JSON.stringify(spec)).not.toContain("UTC");
+    expect(clockOf("2026-12-08T10:15:30.000Z", "Asia/Tokyo")).toBe("19:15:30");
+    expect(clockOf("not a date")).toBe("not a date");
+  });
+
+  it("labels a release as a canary only while it splits traffic", () => {
+    const fleet = clusterWith([
+      svc("checkout-api", "healthy", { activeVersion: "v2.14.2", previousVersion: "v2.14.3", canaryWeightPct: 100 }),
+      svc("auth-edge", "healthy", { activeVersion: "v5.3.0", previousVersion: "v5.2.9", canaryWeightPct: 0 }),
+      svc("billing-worker", "critical", { activeVersion: "v1.9.4", previousVersion: "v1.9.3", canaryWeightPct: 100 }),
+    ]);
+    const spec = buildIncidentBriefingSpec(fleet, []);
+    const rows = ofType(spec, "Table")[0]?.props.rows as string[][];
+    // A rollback leaves previousVersion pointing at the bad build; that is not a canary at 100%.
+    expect(rows.find((row) => row[0] === "checkout-api")?.[4]).toBe("v2.14.2");
+    expect(rows.find((row) => row[0] === "auth-edge")?.[4]).toBe("v5.3.0 drained, v5.2.9 serving");
+    // A critical service with no canary gets a triage, not a rollback "back" to its previous version.
+    const texts = ofType(spec, "Text").map((element) => String(element.props.text));
+    expect(texts[0]).toBe("Ask the Commander to triage the unhealthy services in Code Mode.");
+    expect(ofType(spec, "Progress")).toHaveLength(1);
   });
 
   it("is pure: the same inputs give the same spec", () => {

@@ -14,7 +14,7 @@ import { SERVICE_ID_LIST } from "@/lib/contracts";
 import { splitJsonRenderSegments } from "../_lib/gen-ui";
 import { ApprovalCard, type RespondFn } from "./approval-card";
 import { GenUiRenderer } from "./gen-ui-renderer";
-import { previewJson } from "./util";
+import { nestedCalls, previewJson, summarizeNestedCalls } from "./util";
 
 const SUGGESTIONS: readonly string[] = [
   "Summarize the current blast radius across all 4 services.",
@@ -80,7 +80,8 @@ export function programOf(input: unknown): string | undefined {
   if (typeof input === "string") return input;
   if (!input || typeof input !== "object") return undefined;
   const record = input as Record<string, unknown>;
-  for (const key of ["code", "program", "script", "source"]) {
+  // eve's Code Mode `workflow` tool takes its program as `js`.
+  for (const key of ["js", "code", "program", "script", "source"]) {
     if (typeof record[key] === "string") return record[key] as string;
   }
   return undefined;
@@ -318,14 +319,29 @@ function MessageView({
       </div>
     );
   }
+  const nested = nestedCalls(message.parts);
   return (
     <div className="msg-cmd">
-      {message.parts.map((part, index) => (
-        <PartView key={partKey(part, index)} part={part} respond={respond} disabled={disabled} docked={docked} dockedHere={dockedHere} onReview={onReview} />
-      ))}
+      {message.parts.map((part, index) =>
+        isNestedCall(part) ? null : (
+          <PartView
+            key={partKey(part, index)}
+            part={part}
+            nested={part.type === "tool" ? nested.get(part.callId) : undefined}
+            respond={respond}
+            disabled={disabled}
+            docked={docked}
+            dockedHere={dockedHere}
+            onReview={onReview}
+          />
+        ),
+      )}
     </div>
   );
 }
+
+/** A call a Code Mode program made inside its VM. It folds into its parent's card unless it needs a decision. */
+const isNestedCall = (part: EveMessagePart): boolean => part.type === "tool" && part.parentCallId !== undefined && part.interaction === undefined;
 
 function partKey(part: EveMessagePart, index: number): string {
   if (part.type === "tool") return `tool-${part.callId}`;
@@ -336,6 +352,7 @@ function partKey(part: EveMessagePart, index: number): string {
 
 function PartView({
   part,
+  nested,
   respond,
   disabled,
   docked,
@@ -343,6 +360,7 @@ function PartView({
   onReview,
 }: {
   readonly part: EveMessagePart;
+  readonly nested: readonly EveToolPart[] | undefined;
   readonly respond: RespondFn;
   readonly disabled: boolean;
   readonly docked: string | undefined;
@@ -371,7 +389,7 @@ function PartView({
       }
       return (
         <div className="grid gap-2.5">
-          <ToolCall part={part} />
+          <ToolCall part={part} nested={nested} />
           {part.interaction ? inlineDecision(part.interaction, part.name, part.input, part.state) : null}
         </div>
       );
@@ -441,7 +459,7 @@ function ReplyText({ text, streaming }: { readonly text: string; readonly stream
 }
 
 /** One tool call as an AI Elements `Tool`; Code Mode output goes to a `Terminal`. */
-function ToolCall({ part }: { readonly part: EveToolPart }) {
+function ToolCall({ part, nested }: { readonly part: EveToolPart; readonly nested?: readonly EveToolPart[] }) {
   const codeMode = CODE_MODE.test(part.name);
   const live = isEveToolLive(part.state);
   const errorText = part.error ? `${part.error.code}: ${part.error.message}` : undefined;
@@ -455,7 +473,9 @@ function ToolCall({ part }: { readonly part: EveToolPart }) {
         state={mapEveToolState(part.state)}
         badges={
           codeMode ? (
-            <span className="font-mono text-[11px] text-[var(--taste-ink-faint)]">Code Mode</span>
+            <span className="font-mono text-[11px] text-[var(--taste-ink-faint)]">
+              Code Mode{nested && nested.length > 0 ? ` · ${nested.length} calls in the VM` : ""}
+            </span>
           ) : part.kind === "agent" ? (
             <span className="font-mono text-[11px] text-[var(--taste-ink-faint)]">Subagent</span>
           ) : null
@@ -471,6 +491,11 @@ function ToolCall({ part }: { readonly part: EveToolPart }) {
         ) : (
           <ToolOutput output={part.output} errorText={errorText} />
         )}
+        {nested && nested.length > 0 ? (
+          <p className="dock-note mono px-2.5 pb-2.5">
+            {nested.length} call{nested.length === 1 ? "" : "s"} inside the VM: {summarizeNestedCalls(nested)}
+          </p>
+        ) : null}
       </ToolContent>
     </Tool>
   );

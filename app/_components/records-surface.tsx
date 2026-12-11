@@ -5,7 +5,7 @@ import { cap, postmortemHeadline, rel, toMs } from "./fleet-model";
 import type { Feed } from "./use-telemetry";
 
 const storedIn = (backend: StorageBackend | undefined, folder: string): string =>
-  backend === "vercel-blob" ? `stored in Vercel Blob` : backend === "local" ? `stored in .data/ward/${folder}` : "loading";
+  backend === "vercel-blob" ? `stored in Vercel Blob` : backend === "local" ? `stored on local disk, ${folder}/` : "loading";
 
 export function IncidentsSurface({
   feed,
