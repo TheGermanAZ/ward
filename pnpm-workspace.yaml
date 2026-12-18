@@ -8,3 +8,7 @@ allowBuilds:
 ignoredOptionalDependencies:
   - "@mongodb-js/zstd"
   - node-liblzma
+
+# Refuse to install on a Node.js runtime outside package.json "engines".
+# Guards against CVE-2026-143945 (JSON.parse memory corruption, Node 26.0.0-26.15.0).
+engineStrict: true
